@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -61,6 +62,50 @@ func TestApplyResumesFinalSyncAfterRepeatedDigestMismatch(t *testing.T) {
 	require.Equal(t, 4, sourceScans) // First PVC rescanned each retry, then the second PVC.
 	require.False(t, w.Volumes[0].FinalSyncRetry)
 	require.NoError(t, e.Verify(t.Context()))
+}
+
+func TestLoadStateRejectsUnsafeFinalSyncRetry(t *testing.T) {
+	e, w := instanceFixture(t)
+	e.State.Options.Precopy = false
+	w.Phase = phaseStopped
+	v := w.Volumes[0]
+	v.Phase, v.CopySucceeded, v.FinalSyncRetry = phaseCopied, true, true
+	v.SourceDigest = &Digest{SHA256: strings.Repeat("a", 64), Entries: 2, Bytes: 8}
+	v.TargetDigest = &Digest{SHA256: strings.Repeat("b", 64), Entries: 2, Bytes: 8}
+	path := filepath.Join(t.TempDir(), "retry.json")
+	require.NoError(t, SaveState(path, e.State))
+	for _, tc := range []struct{ change, want string }{
+		{"matching-digests", "最终同步重试意图与卷状态不符"},
+		{"rebound", "最终同步重试意图与卷状态不符"},
+		{"replacement-started", "最终同步重试实例已经进入切换或启动阶段"},
+		{"sibling-switching", "最终同步重试的同实例卷已经进入切换"},
+		{"sibling-rebound", "最终同步重试的同实例卷已经进入切换"},
+	} {
+		t.Run(tc.change, func(t *testing.T) {
+			s, err := LoadState(path)
+			require.NoError(t, err)
+			w := s.Workloads[0]
+			switch tc.change {
+			case "matching-digests":
+				w.Volumes[0].TargetDigest = w.Volumes[0].SourceDigest
+			case "rebound":
+				w.Volumes[0].NewPVCUID = "rebound"
+			case "replacement-started":
+				w.Instance.ReplacementUID = "running"
+			case "sibling-switching":
+				sibling := w.Volumes[1]
+				sibling.Phase, sibling.CopySucceeded = phaseSwitching, true
+				sibling.SourceDigest = &Digest{SHA256: strings.Repeat("c", 64), Entries: 1, Bytes: 4}
+				sibling.TargetDigest = sibling.SourceDigest
+			case "sibling-rebound":
+				w.Volumes[1].NewPVCUID = "sibling"
+			}
+			corrupt := filepath.Join(t.TempDir(), "unsafe.json")
+			require.NoError(t, SaveState(corrupt, s))
+			_, err = LoadState(corrupt)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
 }
 
 func TestFinalSyncRetryRefusesTargetWritesAndConsumers(t *testing.T) {
