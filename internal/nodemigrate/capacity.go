@@ -6,9 +6,10 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Kalen89/kube-migrate/internal/progress"
+
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -102,20 +103,16 @@ func capacityReserve(o Options) (corev1.ResourceList, error) {
 	reserve := corev1.ResourceList{corev1.ResourceCPU: c, corev1.ResourceMemory: m, corev1.ResourcePods: *resource.NewQuantity(pods, resource.DecimalSI)}
 	// User reserves are totals, with an automatically raised minimum for copies.
 	minimum := corev1.ResourceList{}
-	for range max(1, o.PVConcurrency) {
-		addResources(minimum, serviceResources(o.RsyncResources).Requests)
-		addResources(minimum, corev1.ResourceList{corev1.ResourcePods: resource.MustParse("1")})
-	}
-	maxResources(minimum, serviceResources(o.HelperResources).Requests)
+	addResources(minimum, serviceResourceFor("target", o.TargetResources).Requests)
+	addResources(minimum, corev1.ResourceList{corev1.ResourcePods: resource.MustParse("1")})
+	maxResources(minimum, serviceResourceFor("helper", o.HelperResources).Requests)
 	maxResources(reserve, minimum)
 	return reserve, nil
 }
 
 func (e *Engine) checkCapacity(ctx context.Context) error {
-	if e.State.Options.Mode == ModeWorkloads {
-		if err := e.checkPendingPlacement(ctx); err != nil {
-			return err
-		}
+	if err := e.checkPendingPlacement(ctx); err != nil {
+		return err
 	}
 	var node corev1.Node
 	if err := e.Client.Get(ctx, types.NamespacedName{Name: e.State.Target.Name}, &node); err != nil {
@@ -153,42 +150,23 @@ func (e *Engine) checkCapacity(ctx context.Context) error {
 				continue // Already represented by the total helper reserve.
 			}
 			addResources(report.Existing, request)
-		case e.State.Source.Name:
-			if e.State.Options.Mode == ModeWorkloads {
-				continue // The confirmed instance snapshots are counted below.
-			}
-			owner := metav1.GetControllerOf(&p)
-			if owner != nil && owner.Kind == kindDaemonSet {
-				continue
-			} // The target counterpart is counted above.
-			addResources(report.Incoming, request)
 		}
 	}
 	maxResources(report.Reserve, assistants)
-	if e.State.Options.Mode == ModeWorkloads {
-		for _, w := range e.State.Workloads {
-			if w.Instance == nil {
-				continue
-			}
-			replacement := targetPod(w, pods.Items, node.Name)
-			if replacement != nil && replacement.Spec.NodeName == node.Name {
-				continue
-			}
-			request := podRequests(&w.Instance.Pod.Spec)
-			if replacement != nil {
-				request = podRequests(&replacement.Spec)
-			}
-			request[corev1.ResourcePods] = resource.MustParse("1")
-			addResources(report.Incoming, request)
-		}
-	}
-	// One workload at a time rolls out; reserve its largest extra Pod as well.
 	for _, w := range e.State.Workloads {
-		if e.State.Options.Mode != ModeWorkloads && w.Kind == kindDeployment && w.Volume == nil && w.Phase != phaseStarted {
-			q := podRequests(&w.Template.Spec)
-			q[corev1.ResourcePods] = resource.MustParse("2")
-			maxResources(report.Reserve, q)
+		if w.Instance == nil {
+			continue
 		}
+		replacement := targetPod(w, pods.Items, e.State.Target)
+		if replacement != nil && replacement.Spec.NodeName == node.Name {
+			continue
+		}
+		request := podRequests(&w.Instance.Pod.Spec)
+		if replacement != nil {
+			request = podRequests(&replacement.Spec)
+		}
+		request[corev1.ResourcePods] = resource.MustParse("1")
+		addResources(report.Incoming, request)
 	}
 	addResources(report.Required, report.Existing)
 	addResources(report.Required, report.Incoming)
@@ -199,6 +177,11 @@ func (e *Engine) checkCapacity(ctx context.Context) error {
 		}
 	}
 	e.logf("容量预检 node=%s existing=[%s] incoming=[%s] reserve=[%s] required=[%s] allocatable=[%s]", node.Name, formatResources(report.Existing), formatResources(report.Incoming), formatResources(report.Reserve), formatResources(report.Required), formatResources(report.Allocatable))
+	level := progress.Info
+	if active := e.State.ActiveStage; active != nil && active.Stage != "capacity-preflight" {
+		level = progress.Debug
+	}
+	e.observe(progress.Event{Level: level, Kind: "message", Stage: "capacity-preflight", Message: "目标资源容量检查，按 requests 计算", Fields: map[string]string{"node": node.Name, "required": formatResources(report.Required), "allocatable": formatResources(report.Allocatable)}})
 	for key, required := range report.Required {
 		available := report.Allocatable[key]
 		if required.Cmp(available) > 0 {
@@ -246,6 +229,11 @@ func (e *Engine) checkCapacity(ctx context.Context) error {
 	report.Warnings = append(report.Warnings, "容量按 requests 计算；未配置 requests、运行峰值及其他调度约束仍需关注")
 	for _, warning := range report.Warnings {
 		e.logf("容量提示 %s", warning)
+		level := progress.Info
+		if active := e.State.ActiveStage; active != nil && active.Stage != "capacity-preflight" {
+			level = progress.Debug
+		}
+		e.observe(progress.Event{Level: level, Kind: "message", Stage: "capacity-preflight", Message: warning})
 	}
 	return nil
 }
@@ -288,10 +276,8 @@ func sourcePod(w *Workload, pods []corev1.Pod, source string) *corev1.Pod {
 		if terminalPod(p) || p.Spec.NodeName != source || p.Namespace != w.Namespace {
 			continue
 		}
-		for _, uid := range w.OriginalPods {
-			if p.UID == uid {
-				return p
-			}
+		if w.Instance != nil && p.UID == w.Instance.Pod.UID {
+			return p
 		}
 	}
 	return nil
@@ -301,7 +287,7 @@ func (e *Engine) onlineCopy(w *Workload, original *corev1.Pod) bool {
 	if !e.State.Options.Precopy {
 		return false
 	}
-	return w.Instance == nil || original != nil && original.DeletionTimestamp == nil && oneOf(w.Phase, phasePlanned, phasePrepared, phaseStopping)
+	return original != nil && original.DeletionTimestamp == nil && oneOf(w.Phase, phasePlanned, phasePrepared, phaseStopping)
 }
 
 func (e *Engine) checkSourceCopyCapacity(ctx context.Context, pods []corev1.Pod, sourceWarming bool) error {
@@ -318,50 +304,43 @@ func (e *Engine) checkSourceCopyCapacity(ctx context.Context, pods []corev1.Pod,
 			addResources(current, podNodeRequests(&p.Spec))
 		}
 	}
-	if sourceWarming {
+	if sourceWarming || hasPendingScans(e.State) {
 		peak := current.DeepCopy()
-		addResources(peak, podNodeRequests(&corev1.PodSpec{Containers: []corev1.Container{{Resources: serviceResources(e.State.Options.HelperResources)}}}))
+		addResources(peak, podNodeRequests(&corev1.PodSpec{Containers: []corev1.Container{{Resources: serviceResourceFor("helper", e.State.Options.HelperResources)}}}))
 		maxResources(required, peak)
 	}
-	sshd := podNodeRequests(&corev1.PodSpec{Containers: []corev1.Container{{Resources: serviceResources(e.State.Options.SSHDResources)}}})
-	if e.State.Options.Mode != ModeWorkloads {
-		for range max(1, e.State.Options.PVConcurrency) {
-			addResources(current, sshd)
-		}
-		maxResources(required, current)
-	} else {
-		for _, w := range e.State.Workloads {
-			original := sourcePod(w, pods, source.Name)
-			if pendingCopy(w) {
-				peak := current.DeepCopy()
-				// Online rounds overlap the original. Offline rounds run only
-				// after this selected instance exits; unrelated Pods remain.
-				if original != nil && !e.onlineCopy(w, original) {
-					subtractResources(peak, podNodeRequests(&original.Spec))
-				}
-				// A resumed sshd already consumes capacity in current.
-				for _, p := range pods {
-					if p.Spec.NodeName == source.Name && !terminalPod(&p) && copyPod(w, &p) {
-						subtractResources(peak, podNodeRequests(&p.Spec))
-					}
-				}
-				addResources(peak, sshd)
-				maxResources(required, peak)
+	sourceMover := podNodeRequests(&corev1.PodSpec{Containers: []corev1.Container{{Resources: serviceResourceFor("source", e.State.Options.SourceResources)}}})
+	for _, w := range e.State.Workloads {
+		original := sourcePod(w, pods, source.Name)
+		if pendingCopy(w) {
+			peak := current.DeepCopy()
+			// Online rounds overlap the original. Offline rounds run only
+			// after this selected instance exits; unrelated Pods remain.
+			if original != nil && !e.onlineCopy(w, original) {
+				subtractResources(peak, podNodeRequests(&original.Spec))
 			}
-			if original != nil {
-				subtractResources(current, podNodeRequests(&original.Spec))
-			}
+			// A resumed source mover already consumes capacity in current.
 			for _, p := range pods {
 				if p.Spec.NodeName == source.Name && !terminalPod(&p) && copyPod(w, &p) {
-					subtractResources(current, podNodeRequests(&p.Spec))
+					subtractResources(peak, podNodeRequests(&p.Spec))
 				}
+			}
+			addResources(peak, sourceMover)
+			maxResources(required, peak)
+		}
+		if original != nil {
+			subtractResources(current, podNodeRequests(&original.Spec))
+		}
+		for _, p := range pods {
+			if p.Spec.NodeName == source.Name && !terminalPod(&p) && copyPod(w, &p) {
+				subtractResources(current, podNodeRequests(&p.Spec))
 			}
 		}
 	}
 	for key, need := range required {
 		available := source.Status.Allocatable[key]
 		if need.Cmp(available) > 0 {
-			return fmt.Errorf("源节点缺少复制助手容量 resource=%s required=%s allocatable=%s；调整 sshd.resources 或释放源端容量", key, need.String(), available.String())
+			return fmt.Errorf("源节点缺少复制助手容量 resource=%s required=%s allocatable=%s；调整 mover.sourceResources 或释放源端容量", key, need.String(), available.String())
 		}
 	}
 	e.logf("源端复制容量预检 node=%s required=[%s]；按在线/停写阶段计算峰值", source.Name, formatResources(required))
@@ -377,7 +356,7 @@ func copyPod(w *Workload, p *corev1.Pod) bool {
 		return false
 	}
 	for _, v := range workloadVolumes(w) {
-		if p.Labels["app.kubernetes.io/instance"] == "pv-migrate-"+v.CopyID+"-clusterip" {
+		if p.Labels[nativeManagedByLabel] == nativeManagedByValue && p.Labels[nativeCopyIDLabel] == v.CopyID {
 			return true
 		}
 	}

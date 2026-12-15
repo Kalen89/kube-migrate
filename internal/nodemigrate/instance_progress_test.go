@@ -118,7 +118,7 @@ func TestInstanceReportsSeparateRecoveryAndVolumeStages(t *testing.T) {
 	var output bytes.Buffer
 	e.Output = &output
 	require.NoError(t, e.Apply(t.Context(), true))
-	for _, stage := range []string{"source-digest", "final-sync", "target-digest", "wait-pod-created", "wait-pod-scheduled", "wait-container-started", "wait-pod-ready"} {
+	for _, stage := range []string{"parallel-digests", "final-sync", "wait-pod-created", "wait-pod-scheduled", "wait-container-started", "wait-pod-ready"} {
 		require.Contains(t, output.String(), "stage="+stage)
 		found := false
 		for _, event := range e.State.Events {
@@ -135,7 +135,7 @@ func TestCheckpointRefreshesRedactedReportDuringStage(t *testing.T) {
 	e, w := instanceFixture(t)
 	w.Instance.Pod.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "PASSWORD", Value: "must-not-leak"}}
 	path := filepath.Join(t.TempDir(), "state.json")
-	e.Save = func(s *State) error { return SaveState(path, s) }
+	e.Save = NewCheckpointWriter(path, nil)
 	read := func() map[string]any {
 		t.Helper()
 		data, err := os.ReadFile(path + ".report.json")
@@ -150,9 +150,9 @@ func TestCheckpointRefreshesRedactedReportDuringStage(t *testing.T) {
 	w.Phase = phasePreparing
 	require.NoError(t, e.checkpoint())
 	require.Equal(t, phasePreparing, read()["Workloads"].([]any)[0].(map[string]any)["Phase"])
-	require.NoError(t, e.stage(t.Context(), "source-digest", "prod/db", func(context.Context) error {
+	require.NoError(t, e.stage(t.Context(), "parallel-digests", "app/db", func(context.Context) error {
 		active := read()["ActiveStage"].(map[string]any)
-		require.Equal(t, "source-digest", active["stage"])
+		require.Equal(t, "parallel-digests", active["stage"])
 		require.Equal(t, "running", active["status"])
 		return nil
 	}))
@@ -163,31 +163,6 @@ func TestCheckpointRefreshesRedactedReportDuringStage(t *testing.T) {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.True(t, strings.Contains(string(data), "must-not-leak"))
-}
-
-func TestReportFailurePreservesDurableCheckpoint(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	require.NoError(t, os.Mkdir(path+".report.json", 0o700))
-	s := testState()
-	require.ErrorContains(t, SaveState(path, s), "检查点已保存")
-	loaded, err := LoadState(path)
-	require.NoError(t, err)
-	require.Equal(t, s.ID, loaded.ID)
-}
-
-func TestFailedCheckpointNeverPublishesNewerReport(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	s := testState()
-	require.NoError(t, SaveState(path, s))
-	before, err := os.ReadFile(path + ".report.json")
-	require.NoError(t, err)
-	require.NoError(t, os.Remove(path))
-	require.NoError(t, os.Mkdir(path, 0o700))
-	s.Phase = phaseValidated
-	require.Error(t, SaveState(path, s))
-	after, err := os.ReadFile(path + ".report.json")
-	require.NoError(t, err)
-	require.Equal(t, before, after)
 }
 
 func TestRecoveryWaitsShareOneDeadline(t *testing.T) {
@@ -225,7 +200,7 @@ func TestStageDoesNotRunWhenStartCheckpointFails(t *testing.T) {
 	e, _ := instanceFixture(t)
 	e.Save = func(*State) error { return errors.New("checkpoint unavailable") }
 	ran := false
-	err := e.stage(t.Context(), "statefulset-reconcile", "prod/db", func(context.Context) error {
+	err := e.stage(t.Context(), "statefulset-reconcile", "app/db", func(context.Context) error {
 		ran = true
 		return nil
 	})

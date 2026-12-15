@@ -4,13 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,7 +29,7 @@ func TestApplyResumesFinalSyncAfterRepeatedDigestMismatch(t *testing.T) {
 				return `{"version":2,"sha256":"` + strings.Repeat("b", 64) + `","entries":2,"bytes":8}`, nil
 			}
 		}
-		return baseHosts.Run(ctx, host, command)
+		return testRun(baseHosts, ctx, host, command)
 	})
 	e.Copier = copierFunc(func(_ context.Context, _ *State, view *Workload) error {
 		if view.Volume == w.Volumes[0] && view.Volume.Phase == phaseCopying {
@@ -53,7 +50,7 @@ func TestApplyResumesFinalSyncAfterRepeatedDigestMismatch(t *testing.T) {
 		require.True(t, w.Volumes[0].FinalSyncRetry)
 		require.Equal(t, phaseStopped, w.Phase)
 		require.Empty(t, w.Volumes[0].NewPVCUID)
-		require.NoError(t, validateCopyRecoveryState(volumeView(w, w.Volumes[0])))
+		require.NoError(t, validateCopyRecoveryState(e.State, volumeView(w, w.Volumes[0])))
 		// Resume the serialized checkpoint, including the failed validation intent.
 		var resumed State
 		require.NoError(t, json.Unmarshal(checkpoint, &resumed))
@@ -88,10 +85,10 @@ func TestFinalSyncRetryRefusesTargetWritesAndConsumers(t *testing.T) {
 			case "source-running":
 				baseHosts := e.Hosts
 				e.Hosts = hostFunc(func(ctx context.Context, host Host, command string) (string, error) {
-					if strings.HasPrefix(command, runtimeCLI) {
-						return `{"containers":[{"labels":{"io.kubernetes.pod.uid":"` + string(w.Instance.Pod.UID) + `"}}]}`, nil
+					if strings.HasPrefix(command, "cri-query ") {
+						return "true", nil
 					}
-					return baseHosts.Run(ctx, host, command)
+					return testRun(baseHosts, ctx, host, command)
 				})
 			}
 			calls := 0
@@ -103,22 +100,37 @@ func TestFinalSyncRetryRefusesTargetWritesAndConsumers(t *testing.T) {
 	}
 }
 
-func TestCopyResumesPersistedCleanupAfterJobDeletion(t *testing.T) {
+func TestCopyResumesPersistedCleanupAfterTargetPodDeletion(t *testing.T) {
 	for _, failure := range []string{"api-error", "resource-version-conflict"} {
 		t.Run(failure, func(t *testing.T) {
 			e, w, _ := fixture(t)
 			enableTestPrecopy(e)
+			e.State.Options.MoverImage = "example.com/mover:v1"
 			w.Volume.Phase = phasePrecopying
-			job := copyJob(w, w.Volume.CopyID)
-			job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
-			require.NoError(t, e.Client.Create(t.Context(), job))
-			release := copyRelease(w)
-			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "sh.helm.release.v1." + release + ".v1", Namespace: w.Namespace, UID: "own-release", Labels: map[string]string{"owner": "helm", "name": release}}, Type: "helm.sh/release.v1"}
+			attemptID := "aaaa1111"
+			prefix := "km-" + w.Volume.CopyID + "-" + attemptID
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: prefix + "-dst", Namespace: w.Namespace, UID: "dst-pod-uid",
+					Labels: nativeLabels(e.State, w.Volume.CopyID, attemptID, "target"),
+				},
+				Spec: corev1.PodSpec{
+					Volumes: []corev1.Volume{{Name: "dest", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: w.Volume.TemporaryPVC}}}},
+				},
+				Status: corev1.PodStatus{Phase: corev1.PodFailed},
+			}
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: prefix + "-tls", Namespace: w.Namespace, UID: "own-secret",
+					Labels: nativeLabels(e.State, w.Volume.CopyID, attemptID, "secret"),
+				},
+			}
+			require.NoError(t, e.Client.Create(t.Context(), pod))
 			require.NoError(t, e.Client.Create(t.Context(), secret))
-			binary := filepath.Join(t.TempDir(), "copy-tool")
-			require.NoError(t, os.WriteFile(binary, []byte("#!/bin/sh\nexit 17\n"), 0o700))
-			e.State.Options.CopyBinary = binary
-			e.State.Options.StatePath = filepath.Join(t.TempDir(), "state.json")
+			w.Volume.CopyAttempt = &CopyAttempt{
+				ID: attemptID, SecretName: secret.Name, SourceName: prefix + "-src", ServiceName: prefix + "-src", TargetName: pod.Name,
+				SourcePVCUID: w.Volume.PVC.UID, TargetPVCUID: w.Volume.TemporaryUID, SecretUID: secret.UID, TargetUID: pod.UID,
+			}
 			var checkpoint []byte
 			e.Save = func(s *State) error {
 				var err error
@@ -139,18 +151,17 @@ func TestCopyResumesPersistedCleanupAfterJobDeletion(t *testing.T) {
 				}
 				return c.Delete(ctx, obj, opts...)
 			}})
-			c := &processCopier{engine: e}
+			c := &nativeCopier{engine: e}
 			require.Error(t, c.Copy(t.Context(), e.State, w))
-			require.True(t, apierrors.IsNotFound(e.Client.Get(t.Context(), client.ObjectKeyFromObject(job), &batchv1.Job{})))
+			require.True(t, apierrors.IsNotFound(e.Client.Get(t.Context(), client.ObjectKeyFromObject(pod), &corev1.Pod{})))
 			require.NotNil(t, w.Volume.CopyCleanup)
-			require.NoError(t, validateCopyRecoveryState(w))
 			var resumed State
 			require.NoError(t, json.Unmarshal(checkpoint, &resumed))
-			e.State, w = &resumed, resumed.Workloads[0]
+			e.State, w = &resumed, volumeView(resumed.Workloads[0], resumed.Workloads[0].Volumes[0])
 			blocked = false
-			// The actual Copy function must finish cleanup and reach a fresh tool invocation.
-			require.ErrorContains(t, c.Copy(t.Context(), e.State, w), "exit status 17")
+			require.NoError(t, c.cleanup(t.Context(), e.State, w))
 			require.Nil(t, w.Volume.CopyCleanup)
+			require.Nil(t, w.Volume.CopyAttempt)
 			require.True(t, apierrors.IsNotFound(e.Client.Get(t.Context(), client.ObjectKeyFromObject(secret), &corev1.Secret{})))
 		})
 	}
@@ -160,40 +171,55 @@ func TestCopyCleanupRefusesReplacementAndOwnershipDrift(t *testing.T) {
 	for _, change := range []string{"uid", "ownership"} {
 		t.Run(change, func(t *testing.T) {
 			e, w, _ := fixture(t)
+			e.State.Options.MoverImage = "example.com/mover:v1"
 			w.Volume.Phase = phaseCopying
-			job := copyJob(w, w.Volume.CopyID)
-			require.NoError(t, e.Client.Create(t.Context(), job))
-			w.Volume.CopyJobName, w.Volume.CopyJobUID = job.Name, job.UID
-			// Persist the cleanup intent, then interrupt before the first deletion.
+			attemptID := "bbbb2222"
+			prefix := "km-" + w.Volume.CopyID + "-" + attemptID
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: prefix + "-dst", Namespace: w.Namespace, UID: "dst-uid",
+					Labels: nativeLabels(e.State, w.Volume.CopyID, attemptID, "target"),
+				},
+			}
+			require.NoError(t, e.Client.Create(t.Context(), pod))
+			w.Volume.CopyAttempt = &CopyAttempt{
+				ID: attemptID, SecretName: prefix + "-tls", SourceName: prefix + "-src", ServiceName: prefix + "-src", TargetName: pod.Name,
+				SourcePVCUID: w.Volume.PVC.UID, TargetPVCUID: w.Volume.TemporaryUID, TargetUID: pod.UID,
+			}
 			e.Client = interceptor.NewClient(e.Client.(client.WithWatch), interceptor.Funcs{Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
 				return errors.New("interrupted")
 			}})
-			c := &processCopier{engine: e}
+			c := &nativeCopier{engine: e}
 			require.ErrorContains(t, c.cleanup(t.Context(), e.State, w), "interrupted")
-			var changed batchv1.Job
-			require.NoError(t, e.Client.Get(t.Context(), client.ObjectKeyFromObject(job), &changed))
+			var changed corev1.Pod
+			require.NoError(t, e.Client.Get(t.Context(), client.ObjectKeyFromObject(pod), &changed))
 			if change == "uid" {
 				changed.UID = "replacement"
 			} else {
-				changed.Annotations["meta.helm.sh/release-name"] = "foreign"
+				changed.Labels[nativeOpLabel] = "foreign"
 			}
 			require.NoError(t, e.Client.Update(t.Context(), &changed))
 			require.Error(t, c.Copy(t.Context(), e.State, w))
 			require.NotNil(t, w.Volume.CopyCleanup)
-			require.NoError(t, e.Client.Get(t.Context(), client.ObjectKeyFromObject(job), &batchv1.Job{}))
+			require.NoError(t, e.Client.Get(t.Context(), client.ObjectKeyFromObject(pod), &corev1.Pod{}))
 		})
 	}
 }
 
-func TestCopyNeverCleansUnknownReleaseWithoutIntent(t *testing.T) {
+func TestCopyNeverCleansUnknownHelperWithoutAttempt(t *testing.T) {
 	e, w, _ := fixture(t)
 	enableTestPrecopy(e)
+	e.State.Options.MoverImage = "example.com/mover:v1"
 	w.Volume.Phase = phasePrecopying
-	release := copyRelease(w)
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "sh.helm.release.v1." + release + ".v1", Namespace: w.Namespace, UID: "unknown-release", Labels: map[string]string{"owner": "helm", "name": release}}, Type: "helm.sh/release.v1"}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "km-" + w.Volume.CopyID + "-unknown-tls", Namespace: w.Namespace, UID: "unknown-secret",
+			Labels: nativeLabels(e.State, w.Volume.CopyID, "unknown", "secret"),
+		},
+	}
 	require.NoError(t, e.Client.Create(t.Context(), secret))
-	c := &processCopier{engine: e}
-	require.ErrorContains(t, c.Copy(t.Context(), e.State, w), "没有可接续的 Job")
+	c := &nativeCopier{engine: e}
+	require.ErrorContains(t, c.Copy(t.Context(), e.State, w), "被已有辅助资源占用")
 	require.Nil(t, w.Volume.CopyCleanup)
 	require.NoError(t, e.Client.Get(t.Context(), client.ObjectKeyFromObject(secret), &corev1.Secret{}))
 }

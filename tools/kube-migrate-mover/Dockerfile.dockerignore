@@ -1,0 +1,11 @@
+**
+!go.mod
+!go.sum
+!internal/
+!internal/filesystem/
+!internal/filesystem/**
+!internal/moverproto/
+!internal/moverproto/**
+!tools/
+!tools/kube-migrate-mover/
+!tools/kube-migrate-mover/**

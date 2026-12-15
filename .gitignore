@@ -1,6 +1,7 @@
 /bin/
+/internal/toolassets/data/
 /records/
-/.kube-node-migrate/
+/.kube-migrate/
 __pycache__/
 *.test
 coverage.out

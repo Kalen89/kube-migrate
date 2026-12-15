@@ -18,12 +18,12 @@ func TestNamespaceAllowlistTakesPrecedenceOverBlocklist(t *testing.T) {
 		ns      string
 		want    bool
 	}{
-		{"default-business", Options{}, "prod", true},
+		{"default-business", Options{}, "app", true},
 		{"default-system", Options{}, "kube-system", false},
 		{"custom-exclusion", Options{ExcludeNamespaces: []string{"monitoring"}}, "monitoring", false},
 		{"default-system-with-custom-exclusion", Options{ExcludeNamespaces: []string{"monitoring"}}, "kube-system", false},
-		{"allowlist-match", Options{Namespaces: []string{"prod", "pre"}}, "pre", true},
-		{"allowlist-other", Options{Namespaces: []string{"prod"}}, "pre", false},
+		{"allowlist-match", Options{Namespaces: []string{"app", "infra"}}, "infra", true},
+		{"allowlist-other", Options{Namespaces: []string{"app"}}, "infra", false},
 		{"allowlist-overrides-exclusion", Options{Namespaces: []string{"monitoring"}, ExcludeNamespaces: []string{"monitoring"}}, "monitoring", true},
 		{"explicit-system-allowlist", Options{Namespaces: []string{"kube-system"}, ExcludeNamespaces: []string{"kube-system"}}, "kube-system", true},
 	} {
@@ -47,12 +47,12 @@ func addScopeDeployment(t *testing.T, e *Engine, ns, name string) {
 
 func TestPlanResolvesDefaultNamespaceScopeAndPreservesSnapshot(t *testing.T) {
 	e, _ := instanceFixture(t)
-	addScopeDeployment(t, e, "pre", "infra")
+	addScopeDeployment(t, e, "infra", "infra")
 	addScopeDeployment(t, e, "monitoring", "monitor")
 	addScopeDeployment(t, e, "kube-system", "system")
 	for _, pod := range []*corev1.Pod{
-		{ObjectMeta: metav1.ObjectMeta{Name: "static-pod", Namespace: "prod", Annotations: map[string]string{corev1.MirrorPodAnnotationKey: "mirror"}}, Spec: corev1.PodSpec{NodeName: e.State.Source.Name}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "daemon-pod", Namespace: "pre", OwnerReferences: []metav1.OwnerReference{{Kind: kindDaemonSet, UID: "daemon", Controller: pointer(true)}}}, Spec: corev1.PodSpec{NodeName: e.State.Source.Name}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "static-pod", Namespace: "app", Annotations: map[string]string{corev1.MirrorPodAnnotationKey: "mirror"}}, Spec: corev1.PodSpec{NodeName: e.State.Source.Name}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "daemon-pod", Namespace: "infra", OwnerReferences: []metav1.OwnerReference{{Kind: kindDaemonSet, UID: "daemon", Controller: pointer(true)}}}, Spec: corev1.PodSpec{NodeName: e.State.Source.Name}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "excluded-ownerless", Namespace: "monitoring"}, Spec: corev1.PodSpec{NodeName: e.State.Source.Name}},
 	} {
 		require.NoError(t, e.Client.Create(t.Context(), pod))
@@ -62,7 +62,7 @@ func TestPlanResolvesDefaultNamespaceScopeAndPreservesSnapshot(t *testing.T) {
 	o.ExcludeNamespaces = []string{"monitoring"}
 	s, err := e.Plan(t.Context(), o)
 	require.NoError(t, err)
-	require.Equal(t, []string{"pre", "prod"}, s.Options.Namespaces)
+	require.Equal(t, []string{"app", "infra"}, s.Options.Namespaces)
 	require.Equal(t, []string{"kube-system", "monitoring"}, s.Options.ExcludeNamespaces)
 	require.Len(t, s.Workloads, 2)
 	count := s.Capacity.Incoming[corev1.ResourcePods]

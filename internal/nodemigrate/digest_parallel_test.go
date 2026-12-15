@@ -14,7 +14,6 @@ import (
 
 func TestApplyParallelDigestsWaitForBothScansAfterFinalSync(t *testing.T) {
 	e, w := instanceFixture(t)
-	e.State.Options.ParallelDigest = true
 	base := e.Hosts
 	var active, peak, calls atomic.Int32
 	e.State.Options.CopyTimeout = time.Second
@@ -36,7 +35,7 @@ func TestApplyParallelDigestsWaitForBothScansAfterFinalSync(t *testing.T) {
 				return "", ctx.Err()
 			}
 		}
-		return base.Run(ctx, host, command)
+		return testRun(base, ctx, host, command)
 	})
 	require.NoError(t, e.Apply(t.Context(), true))
 	require.Equal(t, int32(4), calls.Load())
@@ -48,7 +47,6 @@ func TestApplyParallelDigestsWaitForBothScansAfterFinalSync(t *testing.T) {
 
 func TestParallelDigestFailureCancelsAndJoinsPeer(t *testing.T) {
 	e, w := instanceFixture(t)
-	e.State.Options.ParallelDigest = true
 	base := e.Hosts
 	both := make(chan struct{})
 	var targetExited atomic.Bool
@@ -63,7 +61,7 @@ func TestParallelDigestFailureCancelsAndJoinsPeer(t *testing.T) {
 			targetExited.Store(true)
 			return "", ctx.Err()
 		}
-		return base.Run(ctx, host, command)
+		return testRun(base, ctx, host, command)
 	})
 	require.ErrorContains(t, e.Apply(t.Context(), true), "source read failed")
 	require.True(t, targetExited.Load())
@@ -75,14 +73,13 @@ func TestParallelDigestFailureCancelsAndJoinsPeer(t *testing.T) {
 
 func TestParallelDigestMismatchResumesByRecopy(t *testing.T) {
 	e, w := instanceFixture(t)
-	e.State.Options.ParallelDigest = true
 	base := e.Hosts
 	mismatch := true // Changed only after Apply joins all digest workers.
 	e.Hosts = hostFunc(func(ctx context.Context, host Host, command string) (string, error) {
 		if mismatch && host.Name == e.State.Target.Name && strings.Contains(command, "--mode 'digest'") {
 			return `{"version":2,"sha256":"` + strings.Repeat("b", 64) + `","entries":2,"bytes":8}`, nil
 		}
-		return base.Run(ctx, host, command)
+		return testRun(base, ctx, host, command)
 	})
 	copies := 0
 	e.Copier = copierFunc(func(_ context.Context, _ *State, view *Workload) error {
@@ -103,9 +100,10 @@ func TestParallelDigestMismatchResumesByRecopy(t *testing.T) {
 func TestParallelDigestResumesCopiedVolumeWithoutSavedSourceHash(t *testing.T) {
 	e, w := instanceFixture(t)
 	e.State.Options.Precopy = false
-	e.State.Options.ParallelDigest = true
 	require.NoError(t, e.ensureHold(t.Context(), w))
 	require.NoError(t, e.Client.Delete(t.Context(), &w.Instance.Pod))
+	w.Instance.StoppedAt = time.Now()
+	w.Instance.EvictionResourceVersion = "123"
 	w.Phase = phaseStopped
 	v := w.Volumes[0]
 	v.Phase, v.CopySucceeded = phaseCopied, true

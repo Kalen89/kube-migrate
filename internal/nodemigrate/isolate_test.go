@@ -23,7 +23,7 @@ func TestMigrationNeverManagesNodeServicesRolesOrMembership(t *testing.T) {
 		require.NotContains(t, command, "etcd")
 		require.NotContains(t, command, " stopp")
 		require.False(t, strings.Contains(command, "crictl") && strings.Contains(command, " stop "))
-		return previous.Run(ctx, h, command)
+		return testRun(previous, ctx, h, command)
 	})
 	var cordoned bool
 	e.Client = interceptor.NewClient(e.Client.(client.WithWatch), interceptor.Funcs{
@@ -71,9 +71,10 @@ func TestCompletedMigrationCanBeVerifiedAfterUserRetiresOldMachine(t *testing.T)
 
 func TestLegacyNodeDispositionCheckpointIsNeverExecuted(t *testing.T) {
 	e, _, _ := fixture(t)
-	require.ErrorContains(t, e.Apply(context.Background(), true), "仅支持 status")
+	e.State.Version = 12
+	require.ErrorContains(t, e.Apply(context.Background(), true), "不支持")
 	var pod corev1.Pod
-	require.NoError(t, e.Client.Get(context.Background(), types.NamespacedName{Namespace: "prod", Name: "db-0"}, &pod))
+	require.NoError(t, e.Client.Get(context.Background(), types.NamespacedName{Namespace: "app", Name: "db-0"}, &pod))
 	require.Nil(t, pod.DeletionTimestamp)
 	require.Equal(t, "old", pod.Spec.NodeName)
 }

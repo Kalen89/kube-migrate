@@ -1,4 +1,4 @@
-# 白名单优先：只迁移 prod、pre、test。
+# 白名单优先：只迁移其中的命名空间；需要时可追加 infra 等。
 # 省略 namespaces 或设为 [] 时，才使用下面的黑名单。
-namespaces: [prod, pre, test]
+namespaces: [app]
 excludeNamespaces: [kube-system, monitoring, logging]

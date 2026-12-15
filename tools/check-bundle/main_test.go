@@ -9,7 +9,28 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestStandaloneVerificationRequiresBothHelperAndMoverArchitectures(t *testing.T) {
+	dir := t.TempDir()
+	var payloads []string
+	require.ElementsMatch(t, []string{
+		"image-helper-amd64.tar", "image-helper-arm64.tar",
+		"image-mover-amd64.tar", "image-mover-arm64.tar",
+	}, expectedAssets())
+	for _, name := range expectedAssets() {
+		data := "embedded " + name
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600))
+		payloads = append(payloads, data)
+	}
+	path := filepath.Join(dir, "app")
+	require.NoError(t, os.WriteFile(path, []byte(strings.Join(payloads, "\n")), 0o700))
+	require.NoError(t, validateEmbeddedAssets(path, dir))
+	require.NoError(t, os.WriteFile(path, []byte(strings.Join(payloads[:len(payloads)-1], "\n")), 0o700))
+	require.ErrorContains(t, validateEmbeddedAssets(path, dir), "image-mover-arm64.tar")
+}
 
 func TestBundleVerificationRejectsIncompleteOrChangedPayload(t *testing.T) {
 	t.Parallel()

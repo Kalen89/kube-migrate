@@ -14,18 +14,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Kalen89/kube-node-migrate/internal/filesystem"
+	"github.com/Kalen89/kube-migrate/internal/filesystem"
 	"github.com/stretchr/testify/require"
-	appsv1 "k8s.io/api/apps/v1"
-	"k8s.io/apimachinery/pkg/types"
 )
 
 type localFilesystemHosts struct {
-	Hosts
+	hostFunc
 	source, target string
 }
 
-func (h localFilesystemHosts) Filesystem(ctx context.Context, node Host, _, _, mode string) (string, error) {
+func (h localFilesystemHosts) Filesystem(ctx context.Context, node Host, pvPath, mode string) (string, error) {
+	if mode == "check-mounts" {
+		return h.hostFunc.Filesystem(ctx, node, pvPath, mode)
+	}
 	path := h.source
 	if node.Name == "new" {
 		path = h.target
@@ -46,9 +47,18 @@ func TestPrecopyFinalSyncRepairsSameMetadataAndDeletesStaleFiles(t *testing.T) {
 	if err != nil {
 		t.Skip("integration test requires rsync")
 	}
-	e, w, _ := fixture(t)
+	e, w := singleVolumeInstanceFixture(t)
 	enableTestPrecopy(e)
-	simulateControllers(e, w)
+	e.Save = validateState
+	// --fsync 需要 rsync >= 3.2.0。生产链路在 kube-migrate-mover 镜像内的 rsync 执行，
+	// 宿主 rsync 可能更旧；垫片仅在宿主支持时透传该参数，参数路径由单测断言。
+	supportsFsync := false
+	if version, err := exec.Command(rsync, "--version").CombinedOutput(); err == nil {
+		var major, minor int
+		if n, _ := fmt.Sscanf(string(version), "rsync version %d.%d", &major, &minor); n == 2 {
+			supportsFsync = major > 3 || (major == 3 && minor >= 2)
+		}
+	}
 	source, target := t.TempDir(), t.TempDir()
 	write := func(name, contents string) {
 		t.Helper()
@@ -61,19 +71,26 @@ func TestPrecopyFinalSyncRepairsSameMetadataAndDeletesStaleFiles(t *testing.T) {
 	stamp := time.Unix(1700000000, 0)
 	require.NoError(t, os.Chtimes(filepath.Join(source, "data"), stamp, stamp))
 	if runtime.GOOS == "linux" {
-		e.Hosts = localFilesystemHosts{e.Hosts, source, target}
+		e.Hosts = localFilesystemHosts{hostFunc: e.Hosts.(hostFunc), source: source, target: target}
 	}
 	var phases []string
 	e.Copier = copierFunc(func(ctx context.Context, state *State, current *Workload) error {
 		phases = append(phases, current.Volume.Phase)
-		flags := copyArgs(state, current, "unused-for-local-rsync")
+		if current.Volume.Phase == phasePrecopying {
+			uid, err := e.liveInstance(ctx, w)
+			require.NoError(t, err)
+			require.Equal(t, w.Instance.Pod.UID, uid)
+		} else {
+			require.NoError(t, e.instanceStopped(ctx, w))
+		}
+		flags := nativeSyncCommand(state, current, "unused-for-local-rsync", false)
 		args := []string{"-a"}
-		for i, flag := range flags {
-			if flag == "--rsync-extra-args" {
-				args = append(args, strings.Fields(flags[i+1])...)
-			}
-			if flag == "--dest-delete-extraneous-files" {
-				args = append(args, "--delete")
+		for _, flag := range flags {
+			switch {
+			case flag == "--fsync" && supportsFsync:
+				args = append(args, "--fsync")
+			case flag == "--checksum", flag == "--delete", flag == "--whole-file", strings.HasPrefix(flag, "--bwlimit="):
+				args = append(args, flag)
 			}
 		}
 		args = append(args, source+"/", target+"/")
@@ -88,14 +105,10 @@ func TestPrecopyFinalSyncRepairsSameMetadataAndDeletesStaleFiles(t *testing.T) {
 			require.NoError(t, os.Remove(filepath.Join(source, "deleted")))
 			require.NoError(t, os.Rename(filepath.Join(source, "old-name"), filepath.Join(source, "new-name")))
 			write("created", "new data")
-		} else {
-			var sts appsv1.StatefulSet
-			require.NoError(t, e.Client.Get(ctx, types.NamespacedName{Namespace: w.Namespace, Name: w.Name}, &sts))
-			require.Zero(t, *sts.Spec.Replicas)
 		}
 		return nil
 	})
-	require.NoError(t, applyLegacyComponents(e, t.Context(), true))
+	require.NoError(t, e.Apply(t.Context(), true))
 	require.Equal(t, []string{phasePrecopying, phaseCopying}, phases)
 	contents, err := os.ReadFile(filepath.Join(target, "data"))
 	require.NoError(t, err)
@@ -108,6 +121,9 @@ func TestPrecopyFinalSyncRepairsSameMetadataAndDeletesStaleFiles(t *testing.T) {
 		_, err := os.Stat(filepath.Join(target, name))
 		require.NoError(t, err)
 	}
-	require.Equal(t, w.Volume.SourceDigest, w.Volume.TargetDigest)
-	require.Equal(t, phaseStarted, w.Volume.Phase)
+	v := w.Volumes[0]
+	require.NotNil(t, v.SourceDigest)
+	require.Equal(t, v.SourceDigest, v.TargetDigest)
+	require.Equal(t, phaseStarted, v.Phase)
+	require.NoError(t, e.Verify(t.Context()))
 }

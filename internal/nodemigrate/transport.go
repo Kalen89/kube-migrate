@@ -1,6 +1,7 @@
 package nodemigrate
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/hex"
@@ -9,25 +10,20 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os/exec"
-	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/Kalen89/kube-node-migrate/internal/filesystem"
+	"github.com/Kalen89/kube-migrate/internal/filesystem"
 )
 
-// Host is the SSH endpoint selected from the Node's InternalIP at planning time.
+// Host is the Node identity selected at planning time.
 type Host struct {
 	Name         string `json:"name"`
 	IP           string `json:"ip"`
 	IPV6         string `json:"ipv6,omitempty"`
-	User         string `json:"user"`
-	Port         int    `json:"port"`
-	Key          string `json:"key,omitempty"`
-	KnownHosts   string `json:"knownHosts,omitempty"`
+	HostPath     string `json:"hostPath,omitempty"`
 	Architecture string `json:"architecture"`
 }
 
@@ -37,8 +33,12 @@ func (h Host) Addr() string {
 	}
 	return h.IPV6
 }
+
 func nodeHost(n *corev1.Node, o Options) (Host, error) {
-	h := Host{Name: n.Name, User: o.SSHUser, Port: o.SSHPort, Key: o.SSHKey, KnownHosts: o.SSHKnownHosts, Architecture: n.Status.NodeInfo.Architecture}
+	h := Host{Name: n.Name, Architecture: n.Status.NodeInfo.Architecture}
+	if o.Pod == "" {
+		h.HostPath = o.Nodes.root(n.Name)
+	}
 	for _, a := range n.Status.Addresses {
 		if a.Type == corev1.NodeInternalIP && net.ParseIP(a.Address) != nil {
 			if strings.Contains(a.Address, ":") {
@@ -54,59 +54,42 @@ func nodeHost(n *corev1.Node, o Options) (Host, error) {
 	return h, nil
 }
 
-type SSHHosts struct{}
-
-func shellQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'" }
-
-// Run never bypasses known_hosts and always uses noninteractive authentication.
-func (SSHHosts) Run(ctx context.Context, h Host, command string) (string, error) {
-	return (SSHHosts{}).runInput(ctx, h, command, nil)
-}
-
-func (SSHHosts) runInput(ctx context.Context, h Host, command string, input io.Reader) (string, error) {
-	if _, bounded := ctx.Deadline(); !bounded {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, defaultWaitTimeout)
-		defer cancel()
+// readScanStderr drains the Pod log stream even when diagnostics exceed the buffer.
+func readScanStderr(stream io.Reader, diagnostics *bytes.Buffer, report func(filesystem.ScanProgress)) {
+	const maxDiagnosticBytes = 32 << 10
+	reader := bufio.NewReader(stream)
+	var fragmented bool
+	for {
+		line, err := reader.ReadSlice('\n')
+		var event filesystem.ScanProgress
+		if stamp, rest, ok := bytes.Cut(line, []byte(" ")); ok {
+			if _, parseErr := time.Parse(time.RFC3339Nano, string(stamp)); parseErr == nil {
+				line = rest
+			}
+		}
+		complete := !fragmented && err != bufio.ErrBufferFull
+		if complete && len(line) > 0 && json.Unmarshal(line, &event) == nil &&
+			event.Kind == filesystem.ScanProgressKind && event.Version == filesystem.ScanProgressVersion {
+			report(event)
+		} else if remaining := maxDiagnosticBytes - diagnostics.Len(); remaining > 0 {
+			diagnostics.Write(line[:min(len(line), remaining)])
+		}
+		fragmented = err == bufio.ErrBufferFull
+		if err != nil && !fragmented {
+			return
+		}
 	}
-	if net.ParseIP(h.Addr()) == nil || h.User == "" || strings.ContainsAny(h.User, "@ \t\n\r") || h.Port < 1 || h.Port > 65535 {
-		return "", errors.New("SSH 端点无效")
-	}
-	if h.User != "root" {
-		command = "sudo -n -- sh -c " + shellQuote(command)
-	}
-	address := h.Addr()
-	if strings.Contains(address, ":") {
-		address = "[" + address + "]"
-	}
-	args := []string{"-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3", "-p", strconv.Itoa(h.Port)}
-	if h.Key != "" {
-		args = append(args, "-i", h.Key)
-	}
-	if h.KnownHosts != "" {
-		args = append(args, "-o", "UserKnownHostsFile="+strconv.Quote(h.KnownHosts))
-	}
-	args = append(args, "--", h.User+"@"+address, command)
-	cmd := exec.CommandContext(ctx, "ssh", args...)
-	var out, stderr bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &stderr
-	cmd.Stdin = input
-	err := cmd.Run()
-	if ctx.Err() != nil {
-		return "", ctx.Err()
-	}
-	if err != nil {
-		return "", fmt.Errorf("节点 %s SSH 命令失败: %w: %s", h.Name, err, strings.TrimSpace(stderr.String()))
-	}
-	return out.String(), nil
 }
 
 type diskSummary = filesystem.Summary
 
 func (e *Engine) filesystem(ctx context.Context, node Host, path, mode string) (*diskSummary, error) {
+	return e.scanFilesystem(ctx, node, path, mode, nil)
+}
+
+func (e *Engine) scanFilesystem(ctx context.Context, node Host, path, mode string, report func(filesystem.ScanProgress)) (*diskSummary, error) {
 	if e.Hosts == nil {
-		return nil, fmt.Errorf("SSH 执行器未初始化")
+		return nil, fmt.Errorf("卷扫描器未初始化")
 	}
 	limit := e.State.Options.CopyTimeout
 	if limit <= 0 {
@@ -114,11 +97,15 @@ func (e *Engine) filesystem(ctx context.Context, node Host, path, mode string) (
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	runner, ok := e.Hosts.(filesystemHost)
-	if !ok {
-		return nil, errors.New("主机执行器不支持 Go 文件系统助手")
+	runner := e.Hosts
+
+	var result string
+	var err error
+	if streaming, ok := runner.(filesystemProgressHost); ok && report != nil {
+		result, err = streaming.FilesystemWithProgress(ctx, node, path, mode, report)
+	} else {
+		result, err = runner.Filesystem(ctx, node, path, mode)
 	}
-	result, err := runner.Filesystem(ctx, node, e.State.Options.FilesystemHelper, path, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -127,12 +114,12 @@ func (e *Engine) filesystem(ctx context.Context, node Host, path, mode string) (
 		return nil, fmt.Errorf("节点 %s 文件系统摘要格式错误: %w", node.Addr(), err)
 	}
 	if summary.Version != filesystem.Version {
-		return nil, errors.New("文件系统助手协议版本不匹配")
+		return nil, errors.New("mover 扫描协议版本不匹配")
 	}
 	if mode != "free" && summary.Entries == 0 {
 		return nil, errors.New("文件系统摘要缺少根目录条目")
 	}
-	if mode == "digest" && !validDigest(&summary.Digest) {
+	if (mode == "digest" || mode == "tree") && !validDigest(&summary.Digest) {
 		return nil, errors.New("文件系统摘要 SHA-256 无效")
 	}
 	if mode == "inventory" {
@@ -151,7 +138,7 @@ func validDigest(d *Digest) bool {
 	return err == nil
 }
 
-// Preflight inspects hosts and may cache the Go helper; it never changes workloads.
+// Preflight checks the migration contract without writing to business volumes.
 func (e *Engine) Preflight(ctx context.Context) error {
 	if err := CheckExecutionState(e.State); err != nil {
 		return err
@@ -177,18 +164,17 @@ func (e *Engine) checkSpace(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		result, err := e.filesystem(ctx, e.State.SourceConfig, path, "inventory")
-		if err != nil {
-			return err
-		}
 		targetPath, err := volumePath(w.Volume.TargetPV)
 		if err != nil {
 			return err
 		}
-		available, err := e.filesystem(ctx, e.State.TargetConfig, targetPath, "inventory")
+		result, available, err := e.inventoryVolumePair(ctx, path, targetPath)
 		if err != nil {
 			return err
 		}
+		srcBytes, srcEntries := result.Bytes, result.Entries
+		w.Volume.SourceBytes = &srcBytes
+		w.Volume.SourceEntries = &srcEntries
 		needs, err := filesystem.RequiredSpace(result, available)
 		if err != nil {
 			return fmt.Errorf("计算 PVC %s/%s 剩余复制空间: %w", w.Namespace, w.Volume.PVC.Name, err)
@@ -218,4 +204,39 @@ func (e *Engine) checkSpace(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (e *Engine) inventoryVolumePair(ctx context.Context, sourcePath, targetPath string) (*diskSummary, *diskSummary, error) {
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type scanResult struct {
+		index   int
+		summary *diskSummary
+		err     error
+	}
+	results := make(chan scanResult, 2)
+	for i, scan := range []struct {
+		host Host
+		path string
+	}{
+		{e.State.SourceConfig, sourcePath},
+		{e.State.TargetConfig, targetPath},
+	} {
+		go func() {
+			summary, err := e.filesystem(scanCtx, scan.host, scan.path, "inventory")
+			if err != nil {
+				cancel()
+			}
+			results <- scanResult{index: i, summary: summary, err: err}
+		}()
+	}
+	var scans [2]scanResult
+	for range 2 {
+		r := <-results
+		scans[r.index] = r
+	}
+	if err := errors.Join(scans[0].err, scans[1].err); err != nil {
+		return nil, nil, err
+	}
+	return scans[0].summary, scans[1].summary, nil
 }

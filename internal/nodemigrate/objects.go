@@ -9,20 +9,22 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Kalen89/kube-migrate/internal/progress"
+
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
-	defaultWaitTimeout = 10 * time.Minute
-	pollInterval       = 2 * time.Second
-	hostnameLabel      = "kubernetes.io/hostname"
+	defaultWaitTimeout  = 10 * time.Minute
+	initialPollInterval = 250 * time.Millisecond
+	pollInterval        = 2 * time.Second
+	hostnameLabel       = "kubernetes.io/hostname"
 )
 
 func volumePath(pv *corev1.PersistentVolume) (string, error) {
@@ -35,6 +37,18 @@ func volumePath(pv *corev1.PersistentVolume) (string, error) {
 	}
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
 		return "", errors.New("只支持具有明确绝对目录的 local / hostPath PV")
+	}
+	return path, nil
+}
+
+// checkedPath limits direct mounts to the specific PV under the configured root.
+func (h Host) checkedPath(pv *corev1.PersistentVolume) (string, error) {
+	path, err := volumePath(pv)
+	if err != nil {
+		return "", err
+	}
+	if h.HostPath != "" && !strings.HasPrefix(path, h.HostPath+"/") {
+		return "", fmt.Errorf("节点 %s 的 PV %s 目录 %q 不在 nodes.hostPath %q 下", h.Name, pv.Name, path, h.HostPath)
 	}
 	return path, nil
 }
@@ -99,22 +113,10 @@ func validatePlacement(spec *corev1.PodSpec, target *corev1.Node) error {
 		(a.PodAntiAffinity != nil && len(a.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution) != 0) {
 		return errors.New("必需 Pod 亲和/反亲和约束需要人工迁移方案")
 	}
-	if a.NodeAffinity == nil || a.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
-		return nil
+	if !nodeAffinitySelects(a, target.Labels, target.Name) {
+		return errors.New("目标节点不满足必需 NodeAffinity")
 	}
-	for _, term := range a.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
-		matches := len(term.MatchExpressions)+len(term.MatchFields) > 0
-		for _, r := range term.MatchExpressions {
-			matches = matches && matchRequirement(r, target.Labels)
-		}
-		for _, r := range term.MatchFields {
-			matches = matches && matchRequirement(r, map[string]string{"metadata.name": target.Name})
-		}
-		if matches {
-			return nil
-		}
-	}
-	return errors.New("目标节点不满足必需 NodeAffinity")
+	return nil
 }
 
 func matchRequirement(r corev1.NodeSelectorRequirement, labels map[string]string) bool {
@@ -155,16 +157,61 @@ func matchRequirement(r corev1.NodeSelectorRequirement, labels map[string]string
 	}
 }
 
-func (e *Engine) wait(ctx context.Context, what string, check func(context.Context) (bool, error)) error {
-	timeout := e.State.Options.WaitTimeout
+func pollWithBackoff(ctx context.Context, timeout time.Duration, check func(context.Context) (bool, error)) error {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	interval := initialPollInterval
+	if timeout > 0 && timeout/4 < interval {
+		interval = max(10*time.Millisecond, timeout/4)
+	}
+	for {
+		done, err := check(ctx)
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		interval = min(interval*2, pollInterval)
+	}
+}
+
+func (e *Engine) Wait(ctx context.Context, what string, check func(context.Context) (bool, error)) error {
+	return e.WaitWithTimeout(ctx, what, e.State.Options.WaitTimeout, check)
+}
+
+// WaitWithTimeout uses the copy deadline for large volume scans.
+func (e *Engine) WaitWithTimeout(ctx context.Context, what string, timeout time.Duration, check func(context.Context) (bool, error)) error {
 	if timeout <= 0 {
 		timeout = defaultWaitTimeout
 	}
 	started, last := time.Now(), time.Time{}
-	if err := wait.PollUntilContextTimeout(ctx, pollInterval, timeout, true, func(ctx context.Context) (bool, error) {
+	observedTimeout := timeout
+	if deadline, ok := ctx.Deadline(); ok {
+		observedTimeout = max(0, min(timeout, time.Until(deadline)))
+	}
+	if err := pollWithBackoff(ctx, timeout, func(ctx context.Context) (bool, error) {
 		done, err := check(ctx)
 		if !done && err == nil && time.Since(last) >= 15*time.Second {
 			e.logf("等待中 resource=%s elapsed=%s timeout=%s", what, time.Since(started).Round(time.Second), timeout)
+			stage, resource := "", ""
+			if active := e.State.ActiveStage; active != nil {
+				stage, resource = active.Stage, active.Resource
+			}
+			e.observe(progress.Event{Level: progress.Wait, Kind: "wait", Stage: stage, Resource: resource, Message: what, Fields: map[string]string{"elapsed": time.Since(started).Round(time.Second).String(), "timeout": observedTimeout.Round(time.Millisecond).String()}})
 			last = time.Now()
 		}
 		return done, err
@@ -194,6 +241,9 @@ func (e *Engine) guard(ctx context.Context, sourceRequired bool) error {
 		if n.UID != identity.UID || !nodeReady(&n) {
 			return fmt.Errorf("节点 %s UID 改变或不 Ready", identity.Name)
 		}
+		if identity.Hostname == "" || n.Labels[hostnameLabel] != identity.Hostname {
+			return fmt.Errorf("节点 %s 的 kubernetes.io/hostname 改变", identity.Name)
+		}
 		if owner := n.Annotations[labelKey]; owner != "" && owner != e.State.ID {
 			return errors.New("节点正由另一迁移操作占用")
 		}
@@ -209,14 +259,6 @@ func (e *Engine) guard(ctx context.Context, sourceRequired bool) error {
 		}
 		if entry.Architecture != n.Status.NodeInfo.Architecture {
 			return fmt.Errorf("节点 %s 的 CPU 架构改变", identity.Name)
-		}
-		for _, role := range []string{"control-plane", "master", "etcd"} {
-			if e.State.Options.Mode == ModeWorkloads {
-				break
-			}
-			if _, ok := n.Labels["node-role.kubernetes.io/"+role]; ok {
-				return errors.New("迁移中的 Agent 被变更为 Server")
-			}
 		}
 	}
 	return nil
@@ -259,7 +301,7 @@ func (e *Engine) getWorkload(ctx context.Context, w *Workload, strictTemplate bo
 	return obj, count, nil
 }
 
-func (e *Engine) workloadPods(ctx context.Context, w *Workload) ([]corev1.Pod, error) {
+func (e *Engine) WorkloadPods(ctx context.Context, w *Workload) ([]corev1.Pod, error) {
 	uids := map[types.UID]bool{w.UID: true}
 	if w.Kind == kindDeployment {
 		var sets appsv1.ReplicaSetList
@@ -302,7 +344,7 @@ func podReady(p *corev1.Pod) bool {
 	return false
 }
 
-func (e *Engine) claimUsers(ctx context.Context, namespace string, names ...string) ([]corev1.Pod, error) {
+func (e *Engine) ClaimUsers(ctx context.Context, namespace string, names ...string) ([]corev1.Pod, error) {
 	var pods corev1.PodList
 	if err := e.Client.List(ctx, &pods, client.InNamespace(namespace)); err != nil {
 		return nil, err
@@ -324,8 +366,8 @@ func (e *Engine) claimUsers(ctx context.Context, namespace string, names ...stri
 	return users, nil
 }
 
-func (e *Engine) noMounts(ctx context.Context, w *Workload) error {
-	users, err := e.claimUsers(ctx, w.Namespace, w.Volume.PVC.Name, w.Volume.TemporaryPVC)
+func (e *Engine) RequireUnmounted(ctx context.Context, w *Workload) error {
+	users, err := e.ClaimUsers(ctx, w.Namespace, w.Volume.PVC.Name, w.Volume.TemporaryPVC)
 	if err != nil {
 		return err
 	}

@@ -19,7 +19,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Kalen89/kube-node-migrate/internal/nodemigrate"
+	"github.com/Kalen89/kube-migrate/internal/toolassets"
 )
 
 type bundleFile struct {
@@ -30,48 +30,50 @@ type bundleFile struct {
 }
 
 func main() {
-	dependencies := flag.String("pv-migrate-dir", "bin", "Directory containing both original pv-migrate archives")
+	singleFiles := flag.Bool("single-files", false, "Verify standalone binaries and write their checksums without creating documentation bundles")
 	version := flag.String("version", "0.1.0", "Expected application version")
 	commit := flag.String("commit", "unknown", "Expected source commit")
 	built := flag.String("built", "unknown", "Expected UTC build time")
 	flag.Parse()
-	if err := run(*dependencies, *version, *commit, *built); err != nil {
+	if err := run(*version, *commit, *built, *singleFiles); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func archiveName(arch string) string {
-	platform := arch
-	if arch == "amd64" {
-		platform = "x86_64"
-	}
-	return "pv-migrate_v3.7.0_linux_" + platform + ".tar.gz"
-}
-
-func run(dependencies, version, commit, built string) error {
+func run(version, commit, built string, singleFiles bool) error {
 	if version == "" || strings.ContainsAny(version, "/\\ \t\r\n") {
 		return errors.New("invalid release version")
 	}
-	// Validate every dependency before producing either architecture's bundle.
+	// Verify both complete payloads before publishing either platform's checksum.
 	for _, arch := range []string{"amd64", "arm64"} {
-		if err := nodemigrate.ValidateCopyArchive(filepath.Join(dependencies, archiveName(arch)), arch); err != nil {
-			return fmt.Errorf("%s offline dependency: %w", arch, err)
-		}
-		if err := validateBinary(filepath.Join("bin", "kube-node-fs-linux-"+arch), arch, ""); err != nil {
+		path := filepath.Join("bin", "kube-migrate-linux-"+arch)
+		metadata := fmt.Sprintf("%s (commit=%s built=%s)", version, commit, built)
+		if err := validateBinary(path, arch, metadata); err != nil {
 			return err
 		}
-		metadata := fmt.Sprintf("%s (commit=%s built=%s)", version, commit, built)
-		if err := validateBinary(filepath.Join("bin", "kube-node-migrate-linux-"+arch), arch, metadata); err != nil {
+		if err := validateEmbeddedAssets(path, "internal/toolassets/data"); err != nil {
 			return err
 		}
 	}
 	for _, arch := range []string{"amd64", "arm64"} {
-		files, err := collectFiles(dependencies, arch)
+		binary := filepath.Join("bin", "kube-migrate-linux-"+arch)
+		digest, err := fileDigest(binary)
 		if err != nil {
 			return err
 		}
-		path := filepath.Join("bin", "kube-node-migrate-"+version+"-linux-"+arch+".tar.gz")
+		if err := os.WriteFile(binary+".sha256", []byte(digest+"  "+filepath.Base(binary)+"\n"), 0o644); err != nil {
+			return err
+		}
+		fmt.Printf("Verified standalone %s, checksum %s.sha256\n", binary, binary)
+		if singleFiles {
+			continue
+		}
+		files, err := collectFiles(arch)
+		if err != nil {
+			return err
+		}
+		path := filepath.Join("bin", "kube-migrate-"+version+"-linux-"+arch+".tar.gz")
 		if err := publishBundle(path, files); err != nil {
 			return err
 		}
@@ -141,17 +143,41 @@ func validateBinary(path, arch, expected string) error {
 	return nil
 }
 
-func collectFiles(dependencies, arch string) (map[string]bundleFile, error) {
+func validateEmbeddedAssets(path, directory string) error {
+	binary, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	for _, name := range expectedAssets() {
+		payload, err := os.ReadFile(filepath.Join(directory, name))
+		if err != nil {
+			return err
+		}
+		if len(payload) == 0 || !bytes.Contains(binary, payload) {
+			return fmt.Errorf("%s: missing or stale embedded tool %s", path, name)
+		}
+	}
+	return nil
+}
+
+func expectedAssets() []string {
+	var names []string
+	for _, nodeArch := range []string{"amd64", "arm64"} {
+		for _, ref := range []string{toolassets.DefaultHelperImage, toolassets.DefaultMoverImage} {
+			names = append(names, toolassets.ImageArchiveName(nodeArch, ref))
+		}
+	}
+	return names
+}
+
+func collectFiles(arch string) (map[string]bundleFile, error) {
 	paths := map[string]string{
-		"kube-node-migrate-linux-" + arch: filepath.Join("bin", "kube-node-migrate-linux-"+arch),
-		"kube-node-fs-linux-amd64":        "bin/kube-node-fs-linux-amd64",
-		"kube-node-fs-linux-arm64":        "bin/kube-node-fs-linux-arm64",
-		archiveName(arch):                 filepath.Join(dependencies, archiveName(arch)),
-		"README.md":                       "README.md",
-		"LICENSE":                         "LICENSE",
-		"CHANGELOG.md":                    "CHANGELOG.md",
-		"README.zh-CN.md":                 "README.zh-CN.md",
-		"CHANGELOG.zh-CN.md":              "CHANGELOG.zh-CN.md",
+		"kube-migrate-linux-" + arch: filepath.Join("bin", "kube-migrate-linux-"+arch),
+		"LICENSE":                    "LICENSE",
+		"README.md":                  "README.md",
+		"README.zh-CN.md":            "README.zh-CN.md",
+		"CHANGELOG.md":               "CHANGELOG.md",
+		"CHANGELOG.zh-CN.md":         "CHANGELOG.zh-CN.md",
 	}
 	for _, directory := range []string{"examples", "docs"} {
 		if err := filepath.WalkDir(directory, func(path string, entry fs.DirEntry, err error) error {

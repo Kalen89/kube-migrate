@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Kalen89/kube-migrate/internal/progress"
+
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
@@ -81,7 +83,7 @@ func (e *Engine) waitTargetInstance(ctx context.Context, w *Workload, name strin
 	} {
 		lastDetail := ""
 		if err := e.stage(ctx, step.stage, workloadKey(w), func(ctx context.Context) error {
-			return e.wait(ctx, strings.TrimPrefix(stageTitle(step.stage), "等待")+" "+name, func(ctx context.Context) (bool, error) {
+			return e.Wait(ctx, strings.TrimPrefix(stageTitle(step.stage), "等待")+" "+name, func(ctx context.Context) (bool, error) {
 				pod, err := e.targetInstance(ctx, w, name, owner)
 				if err != nil {
 					return false, err
@@ -89,7 +91,7 @@ func (e *Engine) waitTargetInstance(ctx context.Context, w *Workload, name strin
 				if pod == nil {
 					// Informer propagation can briefly outlive policy deletion. Retry
 					// the metadata notification, not the eviction or data transfer.
-					if w.Kind == kindStatefulSet && time.Since(lastReconcile) >= 15*time.Second {
+					if w.Kind == kindStatefulSet && len(w.Volumes) > 0 && time.Since(lastReconcile) >= 15*time.Second {
 						if err := e.stage(ctx, "statefulset-reconcile", workloadKey(w), func(ctx context.Context) error { return e.requestStatefulSetReconcile(ctx, w) }); err != nil {
 							return false, err
 						}
@@ -121,6 +123,7 @@ func (e *Engine) waitTargetInstance(ctx context.Context, w *Workload, name strin
 				}
 				if detail != lastDetail {
 					e.logf("目标实例等待详情 stage=%s pod=%s/%s %s", step.stage, w.Namespace, name, detail)
+					e.observe(progress.Event{Level: progress.Wait, Kind: "wait", Stage: step.stage, Resource: workloadKey(w), Message: "等待目标实例状态满足当前阶段要求", Fields: map[string]string{"pod": w.Namespace + "/" + name, "node": pod.Spec.NodeName, "reason": detail}})
 					lastDetail = detail
 				}
 				return false, nil
@@ -128,7 +131,7 @@ func (e *Engine) waitTargetInstance(ctx context.Context, w *Workload, name strin
 		}); err != nil {
 			return err
 		}
-		if step.stage == "wait-pod-created" && w.Kind == kindStatefulSet {
+		if step.stage == "wait-pod-created" && w.Kind == kindStatefulSet && len(w.Volumes) > 0 {
 			if err := e.patchReconcileAnnotation(ctx, w, true); err != nil {
 				return err
 			}

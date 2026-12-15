@@ -27,7 +27,7 @@ func (e *Engine) checkPendingPlacement(ctx context.Context) error {
 			return err
 		}
 		// Earlier instances will remain on the target when later ones move.
-		if targetPod(w, pods.Items, target.Name) == nil {
+		if targetPod(w, pods.Items, e.State.Target) == nil {
 			pods.Items = append(pods.Items, corev1.Pod{Spec: *w.Template.Spec.DeepCopy(), ObjectMeta: w.Template.ObjectMeta})
 			pods.Items[len(pods.Items)-1].Namespace = w.Namespace
 			pods.Items[len(pods.Items)-1].Name = workloadKey(w)
@@ -73,13 +73,15 @@ func (e *Engine) instancePlacement(w *Workload, target *corev1.Node, pods []core
 		return fmt.Errorf("目标节点身份改变、未 Ready 或不可调度")
 	}
 	spec := w.Template.Spec.DeepCopy()
-	if w.Kind == kindDeployment && spec.NodeSelector[hostnameLabel] == e.State.Source.Name {
-		spec.NodeSelector[hostnameLabel] = target.Name
+	if w.Kind == kindDeployment && spec.NodeSelector[hostnameLabel] == e.State.Source.Hostname {
+		spec.NodeSelector[hostnameLabel] = nodeHostname(target)
 	}
-	if err := validatePlacement(spec, target); err != nil {
+	// 计划允许目标节点缺工作负载要求的标签（apply 首个阶段补齐），落点校验
+	// 按补齐后的投影判断，避免计划通过而预检立刻失败。
+	if err := validatePlacement(spec, projectLabels(target, pendingLabelPatches(target, e.State.TargetLabelPatches))); err != nil {
 		return fmt.Errorf("%s: %w", workloadKey(w), err)
 	}
-	replacement := targetPod(w, pods, target.Name)
+	replacement := targetPod(w, pods, e.State.Target)
 	for i := range pods {
 		p := &pods[i]
 		if p == replacement || p.Spec.NodeName != target.Name || terminalPod(p) {
@@ -93,7 +95,7 @@ func (e *Engine) instancePlacement(w *Workload, target *corev1.Node, pods []core
 }
 
 // Match only the selected instance, never an arbitrary peer of its controller.
-func targetPod(w *Workload, pods []corev1.Pod, target string) *corev1.Pod {
+func targetPod(w *Workload, pods []corev1.Pod, target NodeIdentity) *corev1.Pod {
 	if w.Instance == nil {
 		return nil
 	}
@@ -112,7 +114,7 @@ func targetPod(w *Workload, pods []corev1.Pod, target string) *corev1.Pod {
 		if i.ReplacementUID != "" {
 			matches = p.UID == i.ReplacementUID
 		}
-		if matches && (p.Spec.NodeName == target || p.Spec.NodeName == "" && p.Spec.NodeSelector[hostnameLabel] == target) {
+		if matches && (p.Spec.NodeName == target.Name || p.Spec.NodeName == "" && p.Spec.NodeSelector[hostnameLabel] == target.Hostname) {
 			return p
 		}
 	}

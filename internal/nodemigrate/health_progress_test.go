@@ -32,25 +32,19 @@ func TestHealthBeforeAndAfterUseConfiguredStatusAndDoNotFollowRedirects(t *testi
 }
 
 func TestAutomatedMigrationRecordsStagesAndTargetLabel(t *testing.T) {
-	e, w, _ := fixture(t)
-	simulateControllers(e, w)
-	e.State.Options.TargetLabels = map[string]string{MigrationLabel: "true"}
+	e, w := singleVolumeInstanceFixture(t)
+	e.State.TargetLabelPatches = map[string]string{"example.com/storage": "ssd"}
 	var log bytes.Buffer
 	e.Output = &log
-	require.NoError(t, applyLegacyComponents(e, t.Context(), true))
+	require.NoError(t, e.Apply(t.Context(), true))
 	require.Equal(t, phaseValidated, e.State.Phase)
-	require.Contains(t, log.String(), "停止写入")
-	require.Contains(t, log.String(), "卷摘要一致")
+	require.True(t, e.State.TargetLabelsApplied)
+	require.Contains(t, log.String(), "stage=stop-writes")
+	require.Contains(t, log.String(), "源目标完整内容摘要一致")
 	require.NotEmpty(t, e.State.Events)
 	require.NotNil(t, e.State.Capacity)
-	require.Equal(t, w.Volume.SourceDigest, w.Volume.TargetDigest)
-}
-
-func TestMissingTargetDaemonSetBlocksBeforeStoppingWorkload(t *testing.T) {
-	e, w, _ := fixture(t)
-	e.State.DaemonSets = []WorkloadIdentity{{Namespace: w.Namespace, Name: "agent", UID: "ds-uid"}}
-	require.ErrorContains(t, applyLegacyComponents(e, t.Context(), true), "目标系统 DaemonSet")
-	require.Equal(t, phasePrepared, w.Volume.Phase)
+	require.NotNil(t, w.Volumes[0].SourceDigest)
+	require.Equal(t, w.Volumes[0].SourceDigest, w.Volumes[0].TargetDigest)
 }
 
 func TestHealthConfigRejectsURLsThatCouldExposeCredentials(t *testing.T) {
@@ -114,10 +108,13 @@ func TestAuditLogIsPrivateAppendOnlyAndRejectsAliases(t *testing.T) {
 func TestUnhealthyBaselineBlocksBeforeStoppingService(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
 	defer server.Close()
-	e, w, _ := fixture(t)
+	e, w := singleVolumeInstanceFixture(t)
 	e.State.Options.HealthChecks = []HealthCheck{{Name: "login", URL: server.URL}}
-	require.ErrorContains(t, applyLegacyComponents(e, t.Context(), true), "健康检查")
-	require.Equal(t, phasePrepared, w.Volume.Phase)
+	require.ErrorContains(t, e.Apply(t.Context(), true), "健康检查")
+	require.Equal(t, phasePrepared, w.Volumes[0].Phase)
+	require.True(t, w.Instance.EvictionRequestedAt.IsZero())
+	_, err := e.liveInstance(t.Context(), w)
+	require.NoError(t, err)
 }
 
 func TestCheckpointFailureIsLoggedAsFailedStage(t *testing.T) {

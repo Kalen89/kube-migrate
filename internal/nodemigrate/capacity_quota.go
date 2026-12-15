@@ -25,12 +25,9 @@ func (e *Engine) prewarmCapacity(ctx context.Context) (map[string]bool, bool, er
 		}
 		cache, known := caches[host.Name]
 		if !known {
-			cache = map[string]bool{}
-			if e.Hosts != nil {
-				cache, err = e.imageCacheFor(ctx, host)
-				if err != nil {
-					return nil, false, err
-				}
+			cache, err = e.imageCacheFor(ctx, host)
+			if err != nil {
+				return nil, false, err
 			}
 			caches[host.Name] = cache
 		}
@@ -39,6 +36,7 @@ func (e *Engine) prewarmCapacity(ctx context.Context) (map[string]bool, bool, er
 			if err != nil {
 				return nil, false, err
 			}
+
 			if !cache[ref] {
 				warming[group.namespace] = true
 				source = source || host.Name == e.State.Source.Name
@@ -69,7 +67,7 @@ func (e *Engine) namespaceCapacity(
 	pods []corev1.Pod,
 	warming bool,
 ) error {
-	binding, copying := false, false
+	binding, copying, scanning := false, false, false
 	for _, w := range e.State.Workloads {
 		if w.Namespace != namespace || w.Phase == phaseStarted {
 			continue
@@ -77,14 +75,15 @@ func (e *Engine) namespaceCapacity(
 		copying = copying || pendingCopy(w)
 		for _, v := range workloadVolumes(w) {
 			binding = binding || oneOf(v.Phase, phasePlanned, phasePreparing)
+			scanning = scanning || needsScan(v)
 		}
 	}
 	services := map[string]corev1.ResourceList{}
-	for name, configured := range map[string]*corev1.ResourceRequirements{"helper": e.State.Options.HelperResources, "sshd": e.State.Options.SSHDResources, "rsync": e.State.Options.RsyncResources} {
-		if name == "helper" && !warming && !binding || name != "helper" && !copying {
+	for name, configured := range map[string]*corev1.ResourceRequirements{"helper": e.State.Options.HelperResources, "source": e.State.Options.SourceResources, "target": e.State.Options.TargetResources} {
+		if name == "helper" && !warming && !binding && !scanning || name != "helper" && !copying {
 			continue
 		}
-		spec := corev1.PodSpec{Containers: []corev1.Container{{Name: name, Resources: serviceResources(configured)}}}
+		spec := corev1.PodSpec{Containers: []corev1.Container{{Name: name, Resources: serviceResourceFor(name, configured)}}}
 		if err := namespacePodLimits(
 			namespace,
 			name,
@@ -131,16 +130,21 @@ func (e *Engine) namespaceCapacity(
 		subtractResources(peak, warmRemoved)
 		maxResources(extra, peak)
 	}
+	if scanning {
+		// Inventory and verification use one read-only scanner on each node.
+		peak := services["helper"].DeepCopy()
+		addResources(peak, services["helper"])
+		subtractResources(peak, removed)
+		maxResources(extra, peak)
+	}
 	if binding {
 		peak := services["helper"].DeepCopy()
 		subtractResources(peak, bindRemoved)
 		maxResources(extra, peak)
 	}
 	copies := corev1.ResourceList{}
-	for range max(1, e.State.Options.PVConcurrency) {
-		addResources(copies, services["sshd"])
-		addResources(copies, services["rsync"])
-	}
+	addResources(copies, services["source"])
+	addResources(copies, services["target"])
 	// The global serial queue preserves completed replacements when the next
 	// instance moves. Delta is relative to the quota's current Used snapshot.
 	delta := corev1.ResourceList{}
@@ -163,7 +167,7 @@ func (e *Engine) namespaceCapacity(
 			addResources(peak, copies)
 			maxResources(extra, peak)
 		}
-		if targetPod(w, pods, e.State.Target.Name) == nil {
+		if targetPod(w, pods, e.State.Target) == nil {
 			spec := w.Template.Spec.DeepCopy()
 			if err := namespacePodLimits(
 				namespace,

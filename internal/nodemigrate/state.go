@@ -51,14 +51,7 @@ func SaveState(path string, state *State) error {
 		return errors.New("迁移状态未初始化")
 	}
 	state.UpdatedAt = time.Now().UTC()
-	if err := writePrivateJSON(path, state); err != nil {
-		return err
-	}
-	// The private checkpoint is authoritative and must be durable first.
-	if err := SaveReport(path, state); err != nil {
-		return fmt.Errorf("检查点已保存，但脱敏报告刷新失败: %w", err)
-	}
-	return nil
+	return writePrivateJSON(path, state)
 }
 
 func writePrivateJSON(path string, value any) error {
@@ -117,24 +110,8 @@ func LoadState(path string) (*State, error) {
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, err
 	}
-	if state.Version == 2 || state.Version == 3 {
-		state.Version = 5 // Historical node-replacement checkpoints are read-only.
-		// Older tools always migrated one volume at a time without a bandwidth cap.
-		state.Options.PVConcurrency = 1
-		state.Options.RsyncBandwidthLimit = 0
-		state.Options.Precopy = false
-		state.Options.PrecopyRounds = 0
-		state.Options.PrecopyThreshold = 0
-	}
-	if state.Version == 4 {
-		state.Version = 5
-	}
-	if state.Version == 6 || state.Version == 7 {
-		// Original workload checkpoints used the same fixed service resources.
-		state.Version = stateVersion
-	}
-	if state.Version != stateVersion && state.Version != 5 {
-		return nil, fmt.Errorf("迁移状态格式 %d 与当前格式 %d 不兼容，请使用对应版本处理该任务", state.Version, stateVersion)
+	if state.Version != stateVersion {
+		return nil, fmt.Errorf("不支持的节点迁移检查点版本 %d，仅支持 %d", state.Version, stateVersion)
 	}
 	if state.ID == "" || state.ClusterUID == "" {
 		return nil, errors.New("迁移状态版本或身份无效")
@@ -142,9 +119,7 @@ func LoadState(path string) (*State, error) {
 	if err := validateState(&state); err != nil {
 		return nil, err
 	}
-	if state.Version == stateVersion {
-		normalizeServiceResources(&state.Options)
-	}
+	normalizeServiceResources(&state.Options)
 	return &state, nil
 }
 
@@ -152,10 +127,28 @@ func validateState(s *State) error {
 	if err := ValidateOptions(s.Options); err != nil {
 		return err
 	}
-	if s.Options.Mode == ModeWorkloads && len(s.Options.Namespaces) == 0 {
+	if s.SourceConfig.Name != s.Source.Name || s.TargetConfig.Name != s.Target.Name || s.Source.Name != s.Options.Source || s.Target.Name != s.Options.Target {
+		return errors.New("检查点节点身份与计划不一致")
+	}
+	for _, host := range []Host{s.SourceConfig, s.TargetConfig} {
+		root := ""
+		if s.Options.Pod == "" {
+			root = s.Options.Nodes.root(host.Name)
+		}
+		if host.HostPath != root {
+			return errors.New("检查点节点 hostPath 与计划不一致")
+		}
+	}
+	if !oneOf(s.Options.VerificationMode, "fast", "strict") {
+		return errors.New("检查点缺少已归档的校验档位")
+	}
+	if len(s.Options.Namespaces) == 0 {
 		return errors.New("逐实例检查点缺少已经确认的命名空间清单")
 	}
-	if s.Options.Mode == ModeWorkloads && (!oneOf(s.Phase, phasePlanned, phaseValidated) || (s.SourceRestored && s.Phase != phaseValidated)) {
+	if s.Options.Pod != "" && len(s.Workloads) != 1 {
+		return errors.New("指定 Pod 的检查点必须恰好包含一个实例")
+	}
+	if !oneOf(s.Phase, phasePlanned, phaseValidated) || (s.SourceRestored && s.Phase != phaseValidated) {
 		return errors.New("workloads 检查点不得进入整机隔离阶段")
 	}
 	if !oneOf(s.SourceConfig.Architecture, "amd64", "arm64") || s.SourceConfig.Architecture != s.TargetConfig.Architecture {
@@ -165,8 +158,8 @@ func validateState(s *State) error {
 	if err != nil || len(id) != operationRandomBytes || s.Source.Name == "" || s.Target.Name == "" || s.Source.Name == s.Target.Name || s.Source.UID == "" || s.Target.UID == "" || s.SourceConfig.Addr() == s.TargetConfig.Addr() {
 		return errors.New("迁移状态中的节点身份无效")
 	}
-	if !oneOf(s.Phase, phasePlanned, phaseVolumesMoved, phaseWorkloadsMoved, phaseValidated, phaseRetiring, phaseRetired) {
-		return errors.New("未知整机迁移阶段")
+	if s.Source.Hostname == "" || s.Target.Hostname == "" {
+		return errors.New("检查点缺少节点 kubernetes.io/hostname")
 	}
 	seen := make(map[string]bool)
 	volumeIDs := map[string]bool{}
@@ -174,12 +167,8 @@ func validateState(s *State) error {
 		if w == nil || w.UID == "" || w.Name == "" || w.Namespace == "" || w.Replicas < 1 || !oneOf(w.Kind, kindDeployment, kindStatefulSet) {
 			return errors.New("无效工作负载状态")
 		}
-		if s.Options.Mode == ModeWorkloads {
-			if err := validateInstanceState(s, w); err != nil {
-				return err
-			}
-		} else if w.Instance != nil || len(w.Volumes) != 0 || !oneOf(w.Phase, phasePlanned, phaseMoving, phaseStarted) {
-			return errors.New("旧模式含不兼容的逐实例状态")
+		if err := validateInstanceState(s, w); err != nil {
+			return err
 		}
 		key := workloadKey(w)
 		if seen[key] {
@@ -201,7 +190,7 @@ func validateState(s *State) error {
 			}
 		}
 	}
-	return nil
+	return validateReplacementNames(s)
 }
 
 func validateVolumeState(s *State, w *Workload) error {
@@ -209,10 +198,10 @@ func validateVolumeState(s *State, w *Workload) error {
 	if !oneOf(v.Phase, phasePlanned, phasePreparing, phasePrepared, phasePrecopying, phasePrecopyReady, phaseStopping, phaseStopped, phaseCopying, phaseCopied, phaseVerified, phaseSwitching, phaseSwitched, phaseStarting, phaseStarted) {
 		return errors.New("未知卷迁移阶段")
 	}
-	if (w.Instance == nil && w.Replicas != 1) || v.PVC.UID == "" || v.PVC.Name == "" || v.PVC.Namespace != w.Namespace || v.PV.UID == "" || v.PVC.Spec.VolumeName != v.PV.Name || !pvOnNode(&v.PV, s.Source.Name) {
+	if v.PVC.UID == "" || v.PVC.Name == "" || v.PVC.Namespace != w.Namespace || v.PV.UID == "" || v.PVC.Spec.VolumeName != v.PV.Name || !pvOnNode(&v.PV, s.Source.Hostname) {
 		return errors.New("源 PVC/PV 身份不完整")
 	}
-	if _, err := volumePath(&v.PV); err != nil {
+	if _, err := s.SourceConfig.checkedPath(&v.PV); err != nil {
 		return err
 	}
 	if !strings.HasPrefix(v.CopyID, "km-"+s.ID+"-") || len(v.CopyID) > 24 || v.TemporaryPVC != "km-migrate-"+strings.TrimPrefix(v.CopyID, "km-") {
@@ -222,20 +211,20 @@ func validateVolumeState(s *State, w *Workload) error {
 		return errors.New("目标卷身份缺失")
 	}
 	if v.TargetPV != nil {
-		if v.TargetPV.UID == "" || v.TargetPV.Name == v.PV.Name || !pvOnNode(v.TargetPV, s.Target.Name) {
+		if v.TargetPV.UID == "" || v.TargetPV.Name == v.PV.Name || !pvOnNode(v.TargetPV, s.Target.Hostname) {
 			return errors.New("目标 PV 身份无效")
 		}
-		if _, err := volumePath(v.TargetPV); err != nil {
+		if _, err := s.TargetConfig.checkedPath(v.TargetPV); err != nil {
 			return err
 		}
 	}
-	if oneOf(v.Phase, phaseVerified, phaseSwitching, phaseSwitched, phaseStarting, phaseStarted) && (!validDigest(v.SourceDigest) || !validDigest(v.TargetDigest) || *v.SourceDigest != *v.TargetDigest) {
-		return errors.New("已校验阶段缺少匹配的数据摘要")
+	if oneOf(v.Phase, phaseVerified, phaseSwitching, phaseSwitched, phaseStarting, phaseStarted) && !verifiedRecord(s, v) {
+		return errors.New("已校验阶段缺少与校验档位一致的记录")
 	}
-	if err := validatePrecopyState(s.Options, v); err != nil {
+	if err := ValidatePrecopyState(s.Options, v); err != nil {
 		return err
 	}
-	if err := validateCopyRecoveryState(w); err != nil {
+	if err := validateCopyRecoveryState(s, w); err != nil {
 		return err
 	}
 	return nil

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/Kalen89/kube-migrate/internal/progress"
+
 	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -16,9 +18,22 @@ import (
 
 const (
 	leaseDurationSeconds int32 = 60
-	leaseRenewInterval         = 15 * time.Second
 	leaseRequestTimeout        = 10 * time.Second
 )
+
+// var 而非 const 仅为单测缩短时间窗；生产语义见各注释。
+var (
+	leaseRenewInterval = 15 * time.Second
+	// 单次续租超时即弃锁会把几十秒的 API 抖动放大成整趟迁移中止；
+	// 距上次成功超过该宽限才弃锁，最坏情况下弃锁时租约仍有 25s 未过期。
+	leaseRenewGrace = 35 * time.Second
+)
+
+var errLeaseOwnershipLost = errors.New("迁移锁所有权已改变")
+
+func leaseLostPermanently(err error) bool {
+	return errors.Is(err, errLeaseOwnershipLost) || apierrors.IsNotFound(err)
+}
 
 func (e *Engine) acquireLease(ctx context.Context) (*coordinationv1.Lease, error) {
 	key := types.NamespacedName{Namespace: systemNamespace, Name: leaseName}
@@ -67,7 +82,7 @@ func (e *Engine) acquireLease(ctx context.Context) (*coordinationv1.Lease, error
 
 func pointer[T any](value T) *T { return &value }
 
-func (e *Engine) withLease(ctx context.Context, run func(context.Context) error) error {
+func (e *Engine) WithLease(ctx context.Context, run func(context.Context) error) error {
 	lease, err := e.acquireLease(ctx)
 	if err != nil {
 		return err
@@ -75,10 +90,12 @@ func (e *Engine) withLease(ctx context.Context, run func(context.Context) error)
 	runCtx, cancel := context.WithCancel(ctx)
 	finished := make(chan struct{})
 	lost := make(chan error, 1) // One renewal failure; the operation owns and joins this goroutine.
+	observer := e.Progress
 	go func() {
 		defer close(finished)
 		ticker := time.NewTicker(leaseRenewInterval)
 		defer ticker.Stop()
+		lastRenewed := time.Now()
 		for {
 			select {
 			case <-runCtx.Done():
@@ -88,10 +105,26 @@ func (e *Engine) withLease(ctx context.Context, run func(context.Context) error)
 				err := e.renewLease(requestCtx, lease.UID, *lease.Spec.HolderIdentity)
 				stop()
 				if err != nil {
-					lost <- err
+					if !leaseLostPermanently(err) && time.Since(lastRenewed) < leaseRenewGrace {
+						e.logf("迁移锁续租失败，租约有效期内重试: %v", err)
+						if runCtx.Err() == nil {
+							emitObservation(observer, progress.Event{Level: progress.Warn, Kind: "message", Stage: "lease", Resource: leaseName, Message: "迁移锁续租请求失败，在租约有效期内重试", Err: err})
+						} else {
+							emitObservation(observer, progress.Event{Level: progress.Debug, Kind: "cause", Stage: "lease", Resource: leaseName, Message: "执行结束后续租请求已取消", Fields: map[string]string{"reason": "execution-canceled"}, Err: err})
+						}
+						continue
+					}
+					renewalErr := fmt.Errorf("迁移锁续租失败: %w", err)
+					if runCtx.Err() == nil {
+						emitObservation(observer, progress.Event{Level: progress.Debug, Kind: "cause", Stage: "lease", Resource: leaseName, Message: "迁移锁续租失败，取消本地执行；远程复制 Pod 可能仍在运行", Fields: map[string]string{"reason": "lease-lost"}, Err: renewalErr})
+					} else {
+						emitObservation(observer, progress.Event{Level: progress.Debug, Kind: "cause", Stage: "lease", Resource: leaseName, Message: "执行结束后续租请求已取消", Fields: map[string]string{"reason": "execution-canceled"}, Err: renewalErr})
+					}
+					lost <- renewalErr
 					cancel()
 					return
 				}
+				lastRenewed = time.Now()
 			}
 		}
 	}()
@@ -100,7 +133,7 @@ func (e *Engine) withLease(ctx context.Context, run func(context.Context) error)
 	<-finished
 	select {
 	case err := <-lost:
-		result = errors.Join(result, fmt.Errorf("迁移锁续租失败: %w", err))
+		result = errors.Join(result, err)
 	default:
 	}
 	// Release must still run after Ctrl-C, but gets its own short bounded deadline.
@@ -115,7 +148,7 @@ func (e *Engine) renewLease(ctx context.Context, uid types.UID, holder string) e
 		return err
 	}
 	if current.UID != uid || current.Spec.HolderIdentity == nil || *current.Spec.HolderIdentity != holder {
-		return errors.New("迁移锁所有权已改变")
+		return errLeaseOwnershipLost
 	}
 	now := metav1.NewMicroTime(time.Now())
 	current.Spec.RenewTime = &now
