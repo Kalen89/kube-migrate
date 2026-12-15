@@ -57,7 +57,7 @@ func testState() *State {
 		Source: NodeIdentity{Name: "old", UID: "old-uid", Hostname: "old"}, Target: NodeIdentity{Name: "new", UID: "new-uid", Hostname: "new"},
 		SourceConfig: Host{Name: "old", IP: "10.0.0.1", Architecture: "amd64"},
 		TargetConfig: Host{Name: "new", IP: "10.0.0.2", Architecture: "amd64"},
-		Options:      Options{Namespaces: []string{"app"}, Source: "old", Target: "new", StatePath: "/tmp/private/state.json", Kubeconfig: "/tmp/kubeconfig", CopyTimeout: time.Hour, WaitTimeout: 100 * time.Millisecond, HelperImage: "helper:v1", MoverImage: "mover:v0.4.0", VerificationMode: "strict"}}
+		Options:      Options{Namespaces: []string{"app"}, Source: "old", Target: "new", StatePath: "/tmp/private/state.json", Kubeconfig: "/tmp/kubeconfig", CopyTimeout: time.Hour, WaitTimeout: 5 * time.Second, HelperImage: "helper:v1", MoverImage: "mover:v0.4.0", VerificationMode: "strict"}}
 }
 
 func testPV(name, node, claim string, uid types.UID) *corev1.PersistentVolume {

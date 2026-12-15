@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -67,6 +68,7 @@ func TestRefreshPrecopyNeverResetsTerminatingInstance(t *testing.T) {
 func TestSourceImagePullFailureStopsBeforeEvictionWithoutPrecopy(t *testing.T) {
 	e, w := instanceFixture(t)
 	e.State.Options.Precopy = false
+	e.State.Options.WaitTimeout = 100 * time.Millisecond
 	var source corev1.Node
 	require.NoError(t, e.Client.Get(t.Context(), client.ObjectKey{Name: e.State.Source.Name}, &source))
 	source.Status.Images = nil
@@ -79,7 +81,7 @@ func TestSourceImagePullFailureStopsBeforeEvictionWithoutPrecopy(t *testing.T) {
 		}
 		return c.Create(ctx, obj, opts...)
 	}})
-	require.Error(t, e.Apply(t.Context(), true))
+	require.ErrorIs(t, e.Apply(t.Context(), true), context.DeadlineExceeded)
 	require.True(t, warmedSource)
 	var original corev1.Pod
 	require.NoError(t, e.Client.Get(t.Context(), client.ObjectKeyFromObject(&w.Instance.Pod), &original))
