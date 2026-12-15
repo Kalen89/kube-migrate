@@ -270,3 +270,100 @@ func TestWatchNeedsSidecarAndEphemeralExit(t *testing.T) {
 		})
 	}
 }
+
+func TestScanPreflightChecksEveryPendingVolumeBeforeEviction(t *testing.T) {
+	e, w := instanceFixture(t)
+	e.UsePodInspector()
+	ctx := t.Context()
+	require.ErrorContains(t, e.Preflight(ctx), "缺少卷扫描 Pod 日志读取器")
+	e.LogStream = func(context.Context, string, string, string, *metav1.Time) (io.ReadCloser, error) {
+		return nil, fmt.Errorf("preflight cannot stream a dry-run Pod")
+	}
+	denied := w.Volumes[1].PVC.Name
+	var checked []string
+	e.Client = interceptor.NewClient(e.Client.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if p, ok := obj.(*corev1.Pod); ok && p.Labels[scanLabel] != "" {
+				require.Equal(t, []string{metav1.DryRunAll}, (&client.CreateOptions{}).ApplyOptions(opts).DryRun)
+				claim := p.Spec.Volumes[0].PersistentVolumeClaim
+				require.NotNil(t, claim)
+				require.True(t, claim.ReadOnly)
+				checked = append(checked, claim.ClaimName)
+				if claim.ClaimName == denied {
+					return apierrors.NewForbidden(corev1.Resource("pods"), p.Name, fmt.Errorf("blocked by policy"))
+				}
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+	err := e.Apply(ctx, true)
+	require.ErrorContains(t, err, "扫描 Pod 准入预检失败")
+	require.True(t, apierrors.IsForbidden(err))
+	require.ElementsMatch(t, []string{w.Volumes[0].PVC.Name, denied}, checked)
+	denied, checked = "", nil
+	require.NoError(t, e.Preflight(ctx))
+	require.ElementsMatch(t, []string{w.Volumes[0].PVC.Name, w.Volumes[1].PVC.Name}, checked)
+	var scans corev1.PodList
+	require.NoError(t, e.Client.List(ctx, &scans, client.MatchingLabels{labelKey: e.State.ID}))
+	require.Empty(t, scans.Items)
+	require.True(t, w.Instance.EvictionRequestedAt.IsZero())
+}
+
+func TestScanCleanupOnlyRemovesMatchingPods(t *testing.T) {
+	ctx := t.Context()
+	e, w, _ := fixture(t)
+	r := &podInspector{e: e}
+	source, err := r.scanPod(ctx, w, e.State.SourceConfig, "inventory")
+	require.NoError(t, err)
+	target, err := r.scanPod(ctx, w, e.State.TargetConfig, "digest")
+	require.NoError(t, err)
+	source.UID = "pending-scan"
+	target.UID, target.Spec.NodeName = "running-scan", e.State.Target.Name
+	unrelated := businessPod(w, e.State.Source.Name)
+	unrelated.Name, unrelated.UID = "copy-helper", "copy-helper-uid"
+	unrelated.Labels = map[string]string{labelKey: e.State.ID}
+	for _, p := range []*corev1.Pod{source, target, unrelated} {
+		require.NoError(t, e.Client.Create(ctx, p))
+	}
+	require.NoError(t, r.cleanup(ctx))
+	require.NoError(t, r.cleanup(ctx))
+	var live corev1.Pod
+	for _, p := range []*corev1.Pod{source, target} {
+		require.True(t, apierrors.IsNotFound(e.Client.Get(ctx, client.ObjectKeyFromObject(p), &live)))
+	}
+	require.NoError(t, e.Client.Get(ctx, client.ObjectKeyFromObject(unrelated), &live))
+	require.Equal(t, unrelated.UID, live.UID)
+}
+
+func TestApplyPreservesDriftedScanPod(t *testing.T) {
+	for _, change := range []string{"node", "writable", "command", "sidecar", "name"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			e, w := singleVolumeInstanceFixture(t)
+			e.UsePodInspector()
+			p, err := e.Hosts.(*podInspector).scanPod(ctx, volumeView(w, w.Volumes[0]), e.State.TargetConfig, "digest")
+			require.NoError(t, err)
+			switch change {
+			case "node":
+				p.Spec.NodeName = e.State.Source.Name
+			case "writable":
+				p.Spec.Containers[0].VolumeMounts[0].ReadOnly = false
+			case "command":
+				p.Spec.Containers[0].Command = []string{"sleep", "3600"}
+			case "sidecar":
+				p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: "sidecar", Image: "extra:v1"})
+			case "name":
+				p.Name += "-other"
+			}
+			require.NoError(t, e.Client.Create(ctx, p))
+			err = e.Apply(ctx, true)
+			var live corev1.Pod
+			require.NoError(t, e.Client.Get(ctx, client.ObjectKeyFromObject(p), &live))
+			require.Equal(t, p.UID, live.UID)
+			require.NoError(t, e.Client.Get(ctx, client.ObjectKeyFromObject(&w.Instance.Pod), &live))
+			require.Equal(t, w.Instance.Pod.UID, live.UID)
+			require.True(t, w.Instance.EvictionRequestedAt.IsZero())
+			require.ErrorContains(t, err, "遗留扫描 Pod 与计划不符，拒绝删除")
+		})
+	}
+}

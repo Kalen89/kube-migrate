@@ -96,6 +96,15 @@ func TestPrepareWorkDirRestrictsExistingEmptyDir(t *testing.T) {
 // on a system rsync installation or shell utilities.
 func TestMain(m *testing.M) {
 	if filepath.Base(os.Args[0]) == "fake-rsync" {
+		if code := os.Getenv("KM_TEST_RSYNC_EXIT"); code != "" {
+			// Output may reach 100% before rsync reports a partial transfer.
+			fmt.Print("  512  50%  1.00kB/s  0:00:01\r  1,024  100%  1.00kB/s  0:00:00")
+			status, err := strconv.Atoi(code)
+			if err != nil {
+				panic(err)
+			}
+			os.Exit(status)
+		}
 		if err := fakeRsync(os.Args[1:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -103,6 +112,54 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
+}
+
+func TestSyncOnlyToleratesVanishedFilesDuringPrecopy(t *testing.T) {
+	dir := testTLSDir(t)
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	bin := filepath.Join(t.TempDir(), "fake-rsync")
+	require.NoError(t, os.Symlink(exe, bin))
+	for _, tc := range []struct {
+		name            string
+		code            int
+		online, success bool
+	}{
+		{"precopy-vanished", 24, true, true},
+		{"final-vanished", 24, false, false},
+		{"precopy-partial-transfer", 23, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Only the TCP readiness check runs before the simulated rsync exits.
+			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer listener.Close()
+			t.Setenv("KM_TEST_RSYNC_EXIT", strconv.Itoa(tc.code))
+			work := t.TempDir()
+			summary := filepath.Join(work, "summary")
+			args := []string{
+				"--host=127.0.0.1", "--port=" + strconv.Itoa(listener.Addr().(*net.TCPAddr).Port),
+				"--tls-dir=" + dir, "--work-dir=" + work, "--rsync-bin=" + bin,
+				"--termination-log=" + summary, "--dest=" + t.TempDir(),
+			}
+			if tc.online {
+				args = append(args, "--allow-vanished")
+			}
+			err = runSync(t.Context(), args)
+			if !tc.success {
+				require.ErrorContains(t, err, "exit status "+strconv.Itoa(tc.code))
+				require.NoFileExists(t, summary)
+				return
+			}
+			require.NoError(t, err)
+			raw, err := os.ReadFile(summary)
+			require.NoError(t, err)
+			event, ok := moverproto.ParseLine(string(raw))
+			require.True(t, ok)
+			require.Equal(t, moverproto.KindSummary, event.Kind)
+			require.Equal(t, int64(1024), event.Bytes)
+		})
+	}
 }
 
 func fakeRsync(args []string) error {

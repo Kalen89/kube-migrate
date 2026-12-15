@@ -4,15 +4,117 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/Kalen89/kube-migrate/internal/nodemigrate"
 )
+
+func TestStorageResumeRecopiesOnlyVolumeWithTransientWriters(t *testing.T) {
+	ctx := t.Context()
+	c, options, owner := storageFixture(t, kindDeployment)
+	var deployment appsv1.Deployment
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(owner), &deployment))
+	spec := &deployment.Spec.Template.Spec
+	spec.Volumes = append(spec.Volumes, testClaimVolume("unrelated"))
+	require.NoError(t, c.Update(ctx, &deployment))
+	s, err := PlanStorage(ctx, c, options)
+	require.NoError(t, err)
+	require.Len(t, s.Volumes, 2)
+	sim := &simulatedStorageClient{Client: c}
+	r := testStorageRunner(sim, s, &deployment)
+	copies := map[string]int{}
+	r.Copier = testStorageCopier(func(ctx context.Context, _ *nodemigrate.State, w *nodemigrate.Workload) error {
+		name := w.Volume.PVC.Name
+		copies[name]++
+		w.Volume.CopySucceeded = true
+		if name != "data" || copies[name] > 2 {
+			return nil
+		}
+		// The main container is read-only. A writer appears and exits entirely
+		// between checks, first in an init container and then in a debug container.
+		ro := corev1.VolumeMount{Name: name, MountPath: "/data", ReadOnly: true}
+		rw := []corev1.VolumeMount{{Name: name, MountPath: "/data"}}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: w.Namespace, Name: "transient"},
+			Spec: corev1.PodSpec{
+				Volumes:    []corev1.Volume{testClaimVolume(name)},
+				Containers: []corev1.Container{{Name: "reader", VolumeMounts: []corev1.VolumeMount{ro}}},
+			},
+		}
+		if copies[name] == 1 {
+			pod.Spec.InitContainers = []corev1.Container{{Name: "init", VolumeMounts: rw}}
+		} else {
+			pod.Spec.EphemeralContainers = []corev1.EphemeralContainer{{
+				EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debug", VolumeMounts: rw},
+			}}
+		}
+		if err := c.Create(ctx, pod); err != nil {
+			return err
+		}
+		return c.Delete(ctx, pod)
+	})
+	require.ErrorContains(t, r.run(ctx), "最终同步期间再次发现可能的 PVC 写入")
+	require.Equal(t, map[string]int{"data": 2, "unrelated": 1}, copies)
+	saved, err := LoadStorageMigration(options.StatePath)
+	require.NoError(t, err)
+	for _, v := range saved.Volumes {
+		var live corev1.PersistentVolumeClaim
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(&v.PVC), &live))
+		require.Equal(t, v.PVC.UID, live.UID)
+		require.Equal(t, v.PVC.Name != "data", v.CopySucceeded)
+	}
+	resume := testStorageRunner(sim, saved, &deployment)
+	resume.Copier = r.Copier
+	require.NoError(t, resume.run(ctx))
+	require.Equal(t, map[string]int{"data": 3, "unrelated": 1}, copies)
+	require.NoError(t, VerifyStorage(ctx, c, saved))
+}
+
+func TestStorageWatchExpiresDuringReconnect(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	c, options, owner := storageFixture(t, kindDeployment)
+	s, err := PlanStorage(ctx, c, options)
+	require.NoError(t, err)
+	s.PodResourceVersion = "old-checkpoint"
+	sim := &simulatedStorageClient{Client: c}
+	first := true
+	watcher := interceptor.NewClient(sim, interceptor.Funcs{
+		Watch: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) (watch.Interface, error) {
+			if first {
+				first = false
+				// The initial request succeeds but the stream breaks before any events.
+				stream := watch.NewRaceFreeFake()
+				stream.Stop()
+				return stream, nil
+			}
+			if (&client.ListOptions{}).ApplyOptions(opts).Raw.ResourceVersion == "old-checkpoint" {
+				return nil, apierrors.NewResourceExpired("watch history compacted")
+			}
+			return c.Watch(ctx, list, opts...)
+		},
+	})
+	r := testStorageRunner(watcher, s, owner)
+	v := &s.Volumes[0]
+	v.Phase, v.CopySucceeded = phaseVerified, true
+	o, err := r.newSourceObservation(ctx)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, o.close()) }()
+	require.NoError(t, o.check(ctx))
+	require.Equal(t, phasePrepared, v.Phase)
+	require.False(t, v.CopySucceeded)
+	require.NotEmpty(t, s.PodResourceVersion)
+	require.NotEqual(t, "old-checkpoint", s.PodResourceVersion)
+}
 
 func TestStorageTracksShortLivedSourceConsumer(t *testing.T) {
 	for _, readOnly := range []bool{true, false} {
