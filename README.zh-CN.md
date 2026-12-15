@@ -284,3 +284,17 @@ go build -o bin/kube-migrate .
 make images IMAGE_ARCHIVE_DIR=/opt/offline-tools/images
 make release VERSION=0.4.0 IMAGE_ARCHIVE_DIR=/opt/offline-tools/images
 ```
+
+## 许可证
+
+Copyright 2026 kube-migrate contributors.
+
+本项目采用 [Apache License 2.0](LICENSE)。第三方依赖和随包分发的工具各自遵循其原有许可证。
+
+## 致谢
+
+感谢 [pv-migrate](https://github.com/utkuozdemir/pv-migrate) 的作者 [Utku Özdemir](https://github.com/utkuozdemir) 和所有贡献者。本项目早期使用 pv-migrate 在 Kubernetes PVC 之间复制数据。
+
+感谢 [rsync](https://rsync.samba.org/) 的贡献者。`kube-migrate-mover` 现已内置于本项目，使用 rsync 复制数据，并通过 mTLS 加密传输。
+
+感谢 [Kubernetes](https://kubernetes.io/) 社区提供工作负载编排能力，也感谢 [Rancher local-path-provisioner](https://github.com/rancher/local-path-provisioner) 社区提供本地卷动态供应能力。

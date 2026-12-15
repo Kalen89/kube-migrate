@@ -285,3 +285,17 @@ go build -o bin/kube-migrate .
 make images IMAGE_ARCHIVE_DIR=/opt/offline-tools/images
 make release VERSION=0.4.0 IMAGE_ARCHIVE_DIR=/opt/offline-tools/images
 ```
+
+## License
+
+Copyright 2026 kube-migrate contributors.
+
+Licensed under the [Apache License, Version 2.0](LICENSE). Third-party dependencies and bundled tools retain their respective licenses.
+
+## Acknowledgments
+
+We thank [pv-migrate](https://github.com/utkuozdemir/pv-migrate) author [Utku Özdemir](https://github.com/utkuozdemir) and all the project's contributors. Early versions of kube-migrate used pv-migrate to copy data between Kubernetes PVCs.
+
+We also thank the [rsync](https://rsync.samba.org/) contributors. The built-in `kube-migrate-mover` now uses rsync over mTLS to transfer data.
+
+Thanks to the [Kubernetes](https://kubernetes.io/) community for workload orchestration and the [Rancher local-path-provisioner](https://github.com/rancher/local-path-provisioner) community for local volume provisioning.
