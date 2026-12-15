@@ -1,42 +1,66 @@
+namespaces: []
 excludeNamespaces: [kube-system]
-# Use stable Service or platform endpoints; Pod IPs change during migration.
+
+# 仅 node plan 使用。留空时通过 PVC 扫描。
+# 可填写统一的本地 PV 根目录，如 /var/lib/rancher/k3s/storage。
+# overrides 按 Node.metadata.name 精确匹配。扫描 Pod 只读挂载对应卷的目录。
+nodes:
+  hostPath: ""
+  # overrides:
+  #   worker-01: {hostPath: /mnt/local-path}
+  #   worker-02: {hostPath: /data/k3s/storage}
+
+# 目标节点预留容量
 reserve:
   cpu: 200m
   memory: 256Mi
   pods: 2
-# Instance migration is serial; this value must remain 1.
-pvConcurrency: 1
-# KiB/s per rsync stream; 0 means unlimited, not an aggregate bandwidth cap.
-rsyncBandwidthLimit: 0
-# Keep the source Pod running during initial rounds. Final cutover still stops it.
-precopy: true
-precopyRounds: 3
-# 0s: finish successful rounds; >0: require measured rsync runtime within threshold.
-# Neither mode proves consistency; stopped-source final sync and digests are mandatory.
-precopyThreshold: 0s
-# Keep digest scans serial on shared disks; true overlaps full source/target reads
-# after the final checksum sync, without skipping either scan or verification.
-parallelDigest: false
+
+# 在线预同步每路限速，单位 KiB/s。0 表示不限速。停写后始终不限速。
+rsyncBandwidthLimit: 262144
+rsyncCompress: false
+verificationMode: auto
+
+precopy:
+  enabled: true
+  rounds: 1
+  # 0s 表示完成指定轮数即可。设置正时长时，要求至少一轮在该时长内完成。
+  threshold: 0s
+  # 容量和条目数同时低于下限时跳过预同步，停写后再复制。
+  minBytes: 2Gi
+  minFiles: 20000
+
+# 内网仓库可填写 registry.example.com/migration
+registry:
+  repository: ""
+  insecureSkipVerify: false
+  # 匿名访问使用 null。Docker 登录用 auth: {dockerConfig: true}，账号密码用下方配置。
+  auth: null
+  # auth:
+  #   username: kube-migrate
+  #   password: "replace-with-registry-password"
+
 helper:
-  image: docker.io/rancher/mirrored-library-busybox:1.36.1
+  image: docker.io/library/busybox:1.36.1
+  pullSecret: ""
   resources:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {cpu: "1", memory: 512Mi}
-sshd:
-  image: docker.io/utkuozdemir/pv-migrate-sshd:v3.7.0
-  resources:
+mover:
+  image: docker.io/hardys99/kube-migrate-mover:v0.4.0
+  pullSecret: ""
+  sourceResources:
     requests: {cpu: 100m, memory: 128Mi}
     limits: {cpu: "1", memory: 512Mi}
-rsync:
-  image: docker.io/utkuozdemir/pv-migrate-rsync:v3.7.0
-  resources:
-    requests: {cpu: 100m, memory: 128Mi}
-    limits: {cpu: "1", memory: 512Mi}
-# Optional extra checks run before and after the business migration.
-# In-cluster readiness probes are always checked through Pod Ready.
+  targetResources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {cpu: "1", memory: 2Gi}
+
+# 可选的业务 HTTP 健康检查。使用稳定的服务地址，避免使用迁移后会变动的 Pod IP。
+# 启用时用下面的示例替换 healthChecks: []。留空时仍检查 Pod Ready。
 healthChecks: []
 # healthChecks:
-#   - name: cwpp-login
-#     url: https://cwpp.example.com/health
+#   - name: app-health
+#     url: https://app.example.com/health
 #     expectedStatus: 200
-#     insecureSkipVerify: true  # Only for explicitly trusted private endpoints.
+#     insecureSkipVerify: false

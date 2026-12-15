@@ -202,7 +202,94 @@ func TestFileReplacementBetweenInspectionAndOpenIsRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	if _, err := hashFile(t.Context(), root, "data", &expected, make([]byte, 128)); err == nil {
+	if _, err := hashFile(t.Context(), root, "data", &expected, make([]byte, 128), nil); err == nil {
 		t.Fatal("accepted a replaced file")
+	}
+}
+
+func tree(t *testing.T, path string) Digest {
+	t.Helper()
+	s, err := Scan(t.Context(), path, "tree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Version != Version || len(s.SHA256) != 64 || s.Inventory != nil {
+		t.Fatalf("invalid tree summary: %+v", s)
+	}
+	return s.Digest
+}
+
+func TestTreeModeComparesMetadataWithoutReadingContent(t *testing.T) {
+	source, target := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(source, "data"), "content-a")
+	writeFile(t, filepath.Join(target, "data"), "content-b")
+	// 同长度不同内容：tree 必须判等（内容一致性由 rsync --checksum 负责），
+	// digest 必须判异，证明 tree 确实没有读内容。
+	if tree(t, source) != tree(t, target) {
+		t.Fatal("tree mode compared file content")
+	}
+	if digest(t, source) == digest(t, target) {
+		t.Fatal("digest missed a content difference")
+	}
+	if err := os.Chmod(filepath.Join(target, "data"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if tree(t, source) == tree(t, target) {
+		t.Fatal("tree mode missed a permission difference")
+	}
+	if err := os.Chmod(filepath.Join(target, "data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "data"), []byte("longer-content-b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if tree(t, source) == tree(t, target) {
+		t.Fatal("tree mode missed a size difference")
+	}
+	// 多余条目：rsync --delete 漏删会在这里暴露。
+	if err := os.WriteFile(filepath.Join(target, "extra"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "data"), []byte("content-b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if tree(t, source) == tree(t, target) {
+		t.Fatal("tree mode missed an extraneous entry")
+	}
+}
+
+func TestTreeModeTracksOwnershipAndLinkTargets(t *testing.T) {
+	source, target := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(source, "data"), "same")
+	writeFile(t, filepath.Join(target, "data"), "same")
+	if err := os.Symlink("/original", filepath.Join(source, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/renamed", filepath.Join(target, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if tree(t, source) == tree(t, target) {
+		t.Fatal("tree mode missed a symlink target difference")
+	}
+	if err := os.Remove(filepath.Join(target, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/original", filepath.Join(target, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if tree(t, source) != tree(t, target) {
+		t.Fatal("equal metadata trees differed")
+	}
+	if os.Geteuid() == 0 {
+		if err := os.Chown(filepath.Join(target, "data"), 12345, 12346); err != nil {
+			t.Fatal(err)
+		}
+		if tree(t, source) == tree(t, target) {
+			t.Fatal("tree mode missed an ownership difference")
+		}
+	}
+	// 稀疏/块分配差异不进入 tree 记录：同内容不同分配的树必须判等。
+	if tree(t, source).Entries != 3 {
+		t.Fatalf("unexpected entry count: %+v", tree(t, source))
 	}
 }

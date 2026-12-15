@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestCapacityIncludesStoppedInstanceAndDeduplicatesReplacement(t *testing.T) {
@@ -48,16 +49,17 @@ func TestSourceCopyCapacityWithoutPrecopyUsesReleasedInstance(t *testing.T) {
 		wantError             bool
 	}{
 		{"offline-insufficient", "100m", "1500m", false, true},
-		{"offline-reuses-released-resources", "1", "1", false, false},
-		{"online-needs-overlap", "1", "1", true, true},
+		{"offline-reuses-released-resources", "1", "900m", false, false},
+		{"online-needs-overlap", "1", "900m", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, w := instanceFixture(t)
 			e.State.Options.Precopy = tc.precopy
-			e.State.Options.SSHDResources = &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}
+			e.State.Options.SourceResources = &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}}
 			var source corev1.Node
 			require.NoError(t, e.Client.Get(t.Context(), types.NamespacedName{Name: e.State.Source.Name}, &source))
 			source.Status.Allocatable[corev1.ResourceCPU] = resource.MustParse("2")
+
 			require.NoError(t, e.Client.Status().Update(t.Context(), &source))
 			var original corev1.Pod
 			require.NoError(t, e.Client.Get(t.Context(), client.ObjectKeyFromObject(&w.Instance.Pod), &original))
@@ -89,7 +91,11 @@ func TestNamespaceQuotaUsesSerialStagesInsteadOfNodeReserve(t *testing.T) {
 		Hard: corev1.ResourceList{corev1.ResourcePods: resource.MustParse("4"), "count/pods": resource.MustParse("4"), corev1.ResourceRequestsCPU: resource.MustParse("400m"), corev1.ResourceLimitsCPU: resource.MustParse("4")},
 		Used: corev1.ResourceList{corev1.ResourcePods: resource.MustParse("3"), "count/pods": resource.MustParse("3"), corev1.ResourceRequestsCPU: resource.MustParse("300m"), corev1.ResourceLimitsCPU: resource.MustParse("3")},
 	}}
+	// Even offline copies need two read-only scanner Pods before eviction.
+	require.ErrorContains(t, e.namespaceCapacity(w.Namespace, []corev1.ResourceQuota{quota}, nil, []corev1.Pod{*original}, false), "ResourceQuota")
+	quota.Status.Hard = corev1.ResourceList{corev1.ResourcePods: resource.MustParse("5"), "count/pods": resource.MustParse("5"), corev1.ResourceRequestsCPU: resource.MustParse("500m"), corev1.ResourceLimitsCPU: resource.MustParse("5")}
 	require.NoError(t, e.namespaceCapacity(w.Namespace, []corev1.ResourceQuota{quota}, nil, []corev1.Pod{*original}, false))
+	e.State.Options.SourceResources = &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")}}
 	e.State.Options.Precopy = true
 	require.ErrorContains(t, e.namespaceCapacity(w.Namespace, []corev1.ResourceQuota{quota}, nil, []corev1.Pod{*original}, false), "ResourceQuota")
 	// Without PVCs and with cached images, eviction/replacement needs no extra
@@ -105,9 +111,10 @@ func TestNamespaceLimitsApplyPodLimitsAndResourceDefaults(t *testing.T) {
 	w.Template.Spec.Containers[0].Resources = DefaultServiceResources()
 	limits := []corev1.LimitRange{{ObjectMeta: metav1.ObjectMeta{Name: "resources"}, Spec: corev1.LimitRangeSpec{Limits: []corev1.LimitRangeItem{
 		{Type: corev1.LimitTypeContainer, DefaultRequest: corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse("10Mi")}, Default: corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse("20Mi")}, Min: corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse("1Mi")}},
-		{Type: corev1.LimitTypePod, Max: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("768Mi")}},
+		{Type: corev1.LimitTypePod, Max: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2560Mi")}},
 	}}}}
-	spec := corev1.PodSpec{Containers: []corev1.Container{{Name: "one", Resources: DefaultServiceResources()}, {Name: "two", Resources: DefaultServiceResources()}}}
+	// rsync 助手默认 2Gi，Pod 上限须容得下它；业务 Pod 用 3Gi 总量触发超限分支。
+	spec := corev1.PodSpec{Containers: []corev1.Container{{Name: "one", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1536Mi")}}}, {Name: "two", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1536Mi")}}}}}
 	require.ErrorContains(t, namespacePodLimits(w.Namespace, "business", &spec, limits), "Pod 约束")
 	quota := corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: "ephemeral"}, Status: corev1.ResourceQuotaStatus{Hard: corev1.ResourceList{corev1.ResourceRequestsEphemeralStorage: resource.MustParse("19Mi")}, Used: corev1.ResourceList{corev1.ResourceRequestsEphemeralStorage: resource.MustParse("0")}}}
 	// Both copy helpers inherit 10 MiB; the pair exceeds the quota.
@@ -125,18 +132,18 @@ func TestCapacityCacheReadOnceForMultipleNamespaces(t *testing.T) {
 		require.NoError(t, e.Client.Create(t.Context(), quota))
 	}
 	calls := 0
-	previous := e.Hosts
-	e.Hosts = hostFunc(func(ctx context.Context, h Host, command string) (string, error) {
-		if command == "k3s ctr -n k8s.io images check" {
+	e.Client = interceptor.NewClient(e.Client.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*corev1.Node); ok {
 			calls++
 		}
-		return previous.Run(ctx, h, command)
-	})
-	require.NoError(t, e.checkCapacity(t.Context()))
-	require.LessOrEqual(t, calls, 2, "at most one cache read per source/target host")
+		return c.Get(ctx, k, obj, opts...)
+	}})
+	_, _, err := e.prewarmCapacity(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, 2, calls, "at most one cache read per source/target host")
 }
 
-func TestSourcePrewarmChecksHelperBeforeStoppingEvenWithoutPrecopy(t *testing.T) {
+func TestSourceScanNeedsCapacityEvenWithCachedImages(t *testing.T) {
 	for _, cached := range []bool{false, true} {
 		t.Run(map[bool]string{false: "missing", true: "cached"}[cached], func(t *testing.T) {
 			e, w := instanceFixture(t)
@@ -144,24 +151,16 @@ func TestSourcePrewarmChecksHelperBeforeStoppingEvenWithoutPrecopy(t *testing.T)
 			var source corev1.Node
 			require.NoError(t, e.Client.Get(t.Context(), types.NamespacedName{Name: e.State.Source.Name}, &source))
 			source.Status.Allocatable[corev1.ResourceCPU] = resource.MustParse("2")
+			if !cached {
+				source.Status.Images = nil
+			}
 			require.NoError(t, e.Client.Status().Update(t.Context(), &source))
 			var original corev1.Pod
 			require.NoError(t, e.Client.Get(t.Context(), client.ObjectKeyFromObject(&w.Instance.Pod), &original))
 			original.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
 			require.NoError(t, e.Client.Update(t.Context(), &original))
-			previous := e.Hosts
-			e.Hosts = hostFunc(func(ctx context.Context, h Host, command string) (string, error) {
-				if h.Name == e.State.Source.Name && command == "k3s ctr -n k8s.io images check" && !cached {
-					return "", nil
-				}
-				return previous.Run(ctx, h, command)
-			})
 			err := e.checkCapacity(t.Context())
-			if cached {
-				require.NoError(t, err)
-			} else {
-				require.ErrorContains(t, err, "源节点缺少复制助手容量")
-			}
+			require.ErrorContains(t, err, "源节点缺少复制助手容量")
 		})
 	}
 }
@@ -178,7 +177,7 @@ func TestCapacityAndQuotaDoNotDoubleCountResumedCopyHelpers(t *testing.T) {
 	require.NoError(t, e.Client.Status().Update(t.Context(), &target))
 	var pods []corev1.Pod
 	for i, node := range []string{e.State.Source.Name, e.State.Target.Name} {
-		pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: []string{"sshd", "rsync"}[i], Namespace: w.Namespace, Labels: map[string]string{"app.kubernetes.io/instance": "pv-migrate-" + w.Volumes[0].CopyID + "-clusterip"}}, Spec: corev1.PodSpec{NodeName: node, Containers: []corev1.Container{{Name: "copy", Resources: DefaultServiceResources()}}}}
+		pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: []string{"source", "target"}[i], Namespace: w.Namespace, Labels: nativeLabels(e.State, w.Volumes[0].CopyID, "attempt", []string{"source", "target"}[i])}, Spec: corev1.PodSpec{NodeName: node, Containers: []corev1.Container{{Name: "copy", Resources: DefaultServiceResources()}}}}
 		require.NoError(t, e.Client.Create(t.Context(), &pod))
 		pods = append(pods, pod)
 	}

@@ -1,90 +1,66 @@
 package nodemigrate
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
-func appPlacementFixture(t *testing.T) (*Engine, *Workload, Options) {
-	t.Helper()
-	e, w, o := fixture(t)
-	w.Kind = kindDeployment
-	w.Volume = nil
-	w.Owner = &metav1.OwnerReference{APIVersion: "dev.qingteng.cn/v2", Kind: kindApp, Name: "app", UID: "app-uid", Controller: pointer(true)}
-	w.Template.Spec.Volumes = nil
-	w.Template.Spec.NodeSelector = map[string]string{hostnameLabel: "old", "kubernetes.io/os": "linux"}
-	d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: w.Name, Namespace: w.Namespace, UID: w.UID, OwnerReferences: []metav1.OwnerReference{*w.Owner}}, Spec: appsv1.DeploymentSpec{Replicas: pointer(int32(1)), Template: w.Template}}
-	require.NoError(t, e.Client.Create(t.Context(), d))
-	var pod corev1.Pod
-	require.NoError(t, e.Client.Get(t.Context(), types.NamespacedName{Namespace: w.Namespace, Name: "db-0"}, &pod))
-	pod.OwnerReferences[0].Kind = kindDeployment
-	pod.Spec.Volumes = nil
-	require.NoError(t, e.Client.Update(t.Context(), &pod))
+func TestPlanRejectsMissingHostnameAndApplyRejectsDriftBeforeEviction(t *testing.T) {
+	for _, node := range []string{"old", "new"} {
+		t.Run(node, func(t *testing.T) {
+			e, w := singleVolumeInstanceFixture(t)
+			var current corev1.Node
+			require.NoError(t, e.Client.Get(t.Context(), client.ObjectKey{Name: node}, &current))
+			delete(current.Labels, hostnameLabel)
+			require.NoError(t, e.Client.Update(t.Context(), &current))
+			_, err := e.Plan(t.Context(), e.State.Options)
+			require.Error(t, err)
+
+			current.Labels = map[string]string{hostnameLabel: "changed.example"}
+			require.NoError(t, e.Client.Update(t.Context(), &current))
+			require.ErrorContains(t, e.Apply(t.Context(), true), "hostname")
+			require.True(t, w.Instance.EvictionRequestedAt.IsZero())
+			var original corev1.Pod
+			require.NoError(t, e.Client.Get(t.Context(), client.ObjectKeyFromObject(&w.Instance.Pod), &original))
+			require.Equal(t, w.Instance.Pod.UID, original.UID)
+			require.Nil(t, original.DeletionTimestamp)
+		})
+	}
+}
+
+func TestDeploymentRewritesOnlyReplacementHostnameAndPreservesOwner(t *testing.T) {
+	selector := map[string]string{hostnameLabel: "old", "example.com/disk": "ssd"}
+	e, w := deploymentFixture(t, func(d *appsv1.Deployment, rs *appsv1.ReplicaSet) {
+		d.Spec.Template.Spec.NodeSelector = selector
+		rs.Spec.Template.Spec.NodeSelector = selector
+	})
 	var target corev1.Node
-	require.NoError(t, e.Client.Get(t.Context(), types.NamespacedName{Name: "new"}, &target))
-	target.Labels["kubernetes.io/os"] = "linux"
+	require.NoError(t, e.Client.Get(t.Context(), client.ObjectKey{Name: e.State.Target.Name}, &target))
+	target.Labels["example.com/disk"] = "ssd"
 	require.NoError(t, e.Client.Update(t.Context(), &target))
-	return e, w, o
-}
-
-func TestLegacyPlanMovesOnlySourceHostnamePin(t *testing.T) {
-	e, w, o := appPlacementFixture(t)
-	s, err := e.legacyPlan(t.Context(), o)
-	require.NoError(t, err)
-	require.Len(t, s.Workloads, 1)
-	require.Equal(t, "old", s.Workloads[0].Template.Spec.NodeSelector[hostnameLabel], "plan must preserve the original snapshot")
+	require.NoError(t, e.Apply(t.Context(), true))
+	var replacement corev1.Pod
+	require.NoError(t, e.Client.Get(t.Context(), client.ObjectKey{Namespace: w.Namespace, Name: w.Instance.ReplacementName}, &replacement))
+	require.Equal(t, w.Instance.ReplicaSet.UID, metav1.GetControllerOf(&replacement).UID)
+	require.Equal(t, map[string]string{hostnameLabel: "new", "example.com/disk": "ssd"}, replacement.Spec.NodeSelector)
 	var d appsv1.Deployment
 	require.NoError(t, e.Client.Get(t.Context(), client.ObjectKey{Namespace: w.Namespace, Name: w.Name}, &d))
-	d.Spec.Template.Spec.NodeSelector[hostnameLabel] = "third-node"
-	require.NoError(t, e.Client.Update(t.Context(), &d))
-	_, err = e.legacyPlan(t.Context(), o)
-	require.ErrorContains(t, err, "nodeSelector")
+	require.Equal(t, *w.Instance.DeploymentSpec, d.Spec)
+	require.Equal(t, selector, d.Spec.Template.Spec.NodeSelector)
 }
 
-func TestLegacyPinnedStatelessAppMovesAndPreservesOwnerAndOtherSelectors(t *testing.T) {
-	e, w, _ := appPlacementFixture(t)
-	e.Client = interceptor.NewClient(e.Client.(client.WithWatch), interceptor.Funcs{Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-		if err := c.Update(ctx, obj, opts...); err != nil {
-			return err
-		}
-		if d, ok := obj.(*appsv1.Deployment); ok && d.Spec.Template.Spec.NodeSelector[hostnameLabel] == "new" {
-			var pod corev1.Pod
-			if err := c.Get(ctx, client.ObjectKey{Namespace: w.Namespace, Name: "db-0"}, &pod); err != nil {
-				return err
-			}
-			pod.Spec.NodeName = "new"
-			return c.Update(ctx, &pod)
-		}
-		return nil
-	}})
-	require.NoError(t, e.moveWorkload(t.Context(), w))
-	var d appsv1.Deployment
-	require.NoError(t, e.Client.Get(t.Context(), client.ObjectKey{Namespace: w.Namespace, Name: w.Name}, &d))
-	require.Equal(t, "new", d.Spec.Template.Spec.NodeSelector[hostnameLabel])
-	require.Equal(t, "linux", d.Spec.Template.Spec.NodeSelector["kubernetes.io/os"])
-	require.Equal(t, w.Owner.UID, metav1.GetControllerOf(&d).UID)
-	require.Equal(t, int32(1), *d.Spec.Replicas)
-}
-
-func TestLegacyRolloutWaitsForOriginalPodAndRejectsWrongReplacement(t *testing.T) {
-	e, w, _ := appPlacementFixture(t)
-	err := e.waitWorkload(t.Context(), w, true)
-	require.ErrorContains(t, err, "context deadline exceeded", "the original source Pod must be allowed to drain")
-	var pod corev1.Pod
-	key := client.ObjectKey{Namespace: w.Namespace, Name: "db-0"}
-	require.NoError(t, e.Client.Get(t.Context(), key, &pod))
-	pod.Spec.NodeName = "third-node"
-	require.NoError(t, e.Client.Update(t.Context(), &pod))
-	require.ErrorContains(t, e.waitWorkload(t.Context(), w, true), "调度到 third-node")
-	pod.Spec.NodeName = "new"
-	require.NoError(t, e.Client.Update(t.Context(), &pod))
-	require.NoError(t, e.waitWorkload(t.Context(), w, true))
+func TestReplacementOnUnplannedNodeIsNotAdopted(t *testing.T) {
+	e, w := singleVolumeInstanceFixture(t)
+	pod := w.Instance.Pod.DeepCopy()
+	require.NoError(t, e.Client.Delete(t.Context(), pod))
+	pod.UID, pod.ResourceVersion, pod.Spec.NodeName = "replacement", "", "third"
+	require.NoError(t, e.Client.Create(t.Context(), pod))
+	require.ErrorContains(t, e.waitTargetInstance(t.Context(), w, pod.Name, w.UID), "目标实例身份/节点不符")
+	require.Empty(t, w.Instance.ReplacementUID)
+	require.True(t, w.Instance.ReadyAt.IsZero())
 }

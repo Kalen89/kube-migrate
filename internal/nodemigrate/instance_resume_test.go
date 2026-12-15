@@ -67,13 +67,10 @@ func TestRefreshPrecopyNeverResetsTerminatingInstance(t *testing.T) {
 func TestSourceImagePullFailureStopsBeforeEvictionWithoutPrecopy(t *testing.T) {
 	e, w := instanceFixture(t)
 	e.State.Options.Precopy = false
-	base := e.Hosts
-	e.Hosts = hostFunc(func(ctx context.Context, host Host, command string) (string, error) {
-		if host.Name == e.State.Source.Name && strings.HasPrefix(command, "k3s ctr") {
-			return "", nil
-		}
-		return base.Run(ctx, host, command)
-	})
+	var source corev1.Node
+	require.NoError(t, e.Client.Get(t.Context(), client.ObjectKey{Name: e.State.Source.Name}, &source))
+	source.Status.Images = nil
+	require.NoError(t, e.Client.Status().Update(t.Context(), &source))
 	var warmedSource bool
 	e.Client = interceptor.NewClient(e.Client.(client.WithWatch), interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 		if pod, ok := obj.(*corev1.Pod); ok && strings.HasPrefix(pod.Name, "km-migration-warm-") {

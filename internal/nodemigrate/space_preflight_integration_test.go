@@ -4,7 +4,7 @@ package nodemigrate
 
 import (
 	"context"
-	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,30 +12,35 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Kalen89/kube-node-migrate/internal/filesystem"
+	"github.com/Kalen89/kube-migrate/internal/filesystem"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
-type limitedInventoryHosts struct {
-	Hosts
-	source, target string
-	freeBytes      uint64
-}
-
-func (h limitedInventoryHosts) Filesystem(ctx context.Context, node Host, _, _, mode string) (string, error) {
-	path := h.source
-	if node.Name == "new" {
-		path = h.target
+// Production scans reject macOS provenance xattrs. For this flat test directory
+// only, use the actual file sizes and allocation counts with a simulated root
+// if those attributes prevent the Linux inventory helper from running.
+func rsyncFixtureInventory(t *testing.T, dir string) *filesystem.Summary {
+	t.Helper()
+	summary, err := filesystem.Scan(t.Context(), dir, "inventory")
+	if err == nil || runtime.GOOS != "darwin" || !strings.Contains(err.Error(), "extended attributes") {
+		require.NoError(t, err)
+		return summary
 	}
-	summary, err := filesystem.Scan(ctx, path, mode)
-	if err != nil {
-		return "", err
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	summary = spaceInventory(0, 0, 0, 0, 0)
+	for _, entry := range entries {
+		var stat unix.Stat_t
+		require.NoError(t, unix.Lstat(filepath.Join(dir, entry.Name()), &stat))
+		require.True(t, entry.Type().IsRegular())
+		summary.Inventory = append(summary.Inventory, filesystem.FileMetadata{
+			Path: []byte(entry.Name()), Type: filesystem.TypeRegular, Size: uint64(stat.Size), AllocatedBytes: uint64(stat.Blocks) * 512,
+		})
+		summary.Entries++
+		summary.Bytes += uint64(stat.Size)
 	}
-	if node.Name == "new" {
-		summary.FreeBytes, summary.FreeInodes = h.freeBytes, 2
-	}
-	data, err := json.Marshal(summary)
-	return string(data), err
+	return summary
 }
 
 func TestSpacePreflightAfterRealRsyncUsesLargestReplacement(t *testing.T) {
@@ -56,20 +61,25 @@ func TestSpacePreflightAfterRealRsyncUsesLargestReplacement(t *testing.T) {
 			for i := range tc.files {
 				require.NoError(t, os.WriteFile(filepath.Join(source, string(rune('a'+i))), []byte(strings.Repeat("x", tc.size)), 0o600))
 			}
-			// The real metadata scan remains read-only. macOS provenance xattrs
-			// are outside the supported Linux volume contract.
-			if _, err := filesystem.Scan(t.Context(), source, "inventory"); err != nil {
-				if runtime.GOOS == "darwin" && strings.Contains(err.Error(), "extended attributes") {
-					t.Skip(err)
-				}
-				t.Fatal(err)
-			}
-			output, err := exec.CommandContext(t.Context(), rsync, "-a", source+"/", target+"/").CombinedOutput()
-			require.NoError(t, err, string(output))
 			e, w, _ := fixture(t)
-			w.Volume.Phase = phasePrecopyReady
-			e.Hosts = limitedInventoryHosts{Hosts: e.Hosts, source: source, target: target, freeBytes: 128 << 10}
-			err = e.checkSpace(t.Context())
+			enableTestPrecopy(e)
+			e.Save = validateState
+			e.Copier = copierFunc(func(ctx context.Context, _ *State, view *Workload) error {
+				require.Equal(t, phasePrecopying, view.Volume.Phase)
+				output, err := exec.CommandContext(ctx, rsync, "-a", source+"/", target+"/").CombinedOutput()
+				if err != nil {
+					return fmt.Errorf("rsync: %w: %s", err, output)
+				}
+				return nil
+			})
+			require.NoError(t, e.precopyVolume(t.Context(), w))
+			require.Equal(t, phasePrecopyReady, w.Volume.Phase)
+			src, dst := rsyncFixtureInventory(t, source), rsyncFixtureInventory(t, target)
+			require.Equal(t, uint64(tc.files*tc.size), dst.Bytes)
+			require.Equal(t, src.Entries, dst.Entries)
+			dst.FreeBytes, dst.FreeInodes = 128<<10, 2
+			inventoryHosts(t, e, src, dst)
+			err := e.checkSpace(t.Context())
 			if tc.wantError {
 				require.ErrorContains(t, err, "空间/inode 不足")
 			} else {

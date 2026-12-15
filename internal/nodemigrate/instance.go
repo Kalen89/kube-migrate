@@ -2,12 +2,16 @@ package nodemigrate
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"time"
 
+	"github.com/Kalen89/kube-migrate/internal/progress"
+
 	admissionv1 "k8s.io/api/admissionregistration/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -25,8 +29,8 @@ func (e *Engine) preflightInstances(ctx context.Context) error {
 	if err := e.checkPendingPlacement(ctx); err != nil {
 		return err
 	}
-	if e.Hosts == nil {
-		return errors.New("迁移镜像缓存/卷校验需要 SSH 执行器")
+	if err := e.checkNodeAccess(ctx); err != nil {
+		return err
 	}
 	probes, err := e.admissionProbes(ctx)
 	if err != nil {
@@ -52,7 +56,7 @@ func (e *Engine) preflightInstances(ctx context.Context) error {
 		if err := e.instanceController(ctx, w); err != nil {
 			return err
 		}
-		if w.Kind == kindStatefulSet && w.Phase != phaseStarted {
+		if w.Kind == kindStatefulSet && len(w.Volumes) > 0 && w.Phase != phaseStarted {
 			if err := e.patchReconcileAnnotation(ctx, w, false, client.DryRunAll); err != nil {
 				return fmt.Errorf("StatefulSet 协调元数据 patch dry-run: %w", err)
 			}
@@ -81,24 +85,8 @@ func (e *Engine) preflightInstances(ctx context.Context) error {
 			return errors.New("恢复前 Binding 身份/内容改变")
 		}
 	}
-	if HasPendingVolumes(e.State) {
-		for _, host := range []Host{e.State.SourceConfig, e.State.TargetConfig} {
-			if _, err := e.filesystem(ctx, host, "/", "free"); err != nil {
-				return err
-			}
-		}
-		for _, view := range volumeViews(e.State) {
-			if view.Volume.Phase == phaseStarted {
-				continue
-			}
-			path, err := volumePath(&view.Volume.PV)
-			if err != nil {
-				return err
-			}
-			if _, err = e.filesystem(ctx, e.State.SourceConfig, path, "probe"); err != nil {
-				return err
-			}
-		}
+	if inspector, ok := e.Hosts.(*podInspector); ok {
+		return inspector.preflight(ctx)
 	}
 	return nil
 }
@@ -107,7 +95,7 @@ func (e *Engine) instancePeers(ctx context.Context, w *Workload, originalPresent
 	if err := e.instanceController(ctx, w); err != nil {
 		return err
 	}
-	pods, err := e.workloadPods(ctx, w)
+	pods, err := e.WorkloadPods(ctx, w)
 	if err != nil {
 		return err
 	}
@@ -148,37 +136,28 @@ func (e *Engine) instanceStopped(ctx context.Context, w *Workload) error {
 	if !apierrors.IsNotFound(err) {
 		return err
 	}
-	output, err := e.Hosts.Run(ctx, e.State.SourceConfig, runtimeCLI+" ps -o json")
-	if err != nil {
-		return err
+	if w.Instance.StoppedAt.IsZero() || w.Instance.EvictionResourceVersion == "" {
+		return errors.New("缺少原实例终止证据，禁止复制或改绑")
 	}
-	var running struct {
-		Containers []struct {
-			Labels map[string]string `json:"labels"`
-		} `json:"containers"`
-	}
-	if err = json.Unmarshal([]byte(output), &running); err != nil {
-		return errors.New("无法解析源运行时容器状态")
-	}
-	for _, c := range running.Containers {
-		if c.Labels["io.kubernetes.pod.uid"] == string(w.Instance.Pod.UID) {
-			return errors.New("源实例容器仍在运行")
-		}
-	}
+	e.observe(progress.Event{Level: progress.Debug, Kind: "message", Stage: "stop-writes", Resource: workloadKey(w), Message: "已复核源 Pod 和原容器均已退出", Fields: map[string]string{"sourceStopped": "true", "pod": w.Instance.Pod.Name}})
 	return nil
+}
+
+func (e *Engine) requiresReadySource(w *Workload) bool {
+	return e.State.Options.Precopy && len(workloadVolumes(w)) > 0
 }
 
 func (e *Engine) stopInstance(ctx context.Context, w *Workload) (result error) {
 	// A failed activation/eviction must not disable healing of the still-live
 	// original. Once termination begins, retain the hold and fail closed.
 	defer func() {
-		if result == nil {
+		if result == nil || !w.Instance.EvictionRequestedAt.IsZero() {
 			return
 		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		var p corev1.Pod
-		if err := e.Client.Get(cleanup, client.ObjectKeyFromObject(&w.Instance.Pod), &p); err == nil && p.UID == w.Instance.Pod.UID && p.DeletionTimestamp == nil && podReady(&p) {
+		if err := e.Client.Get(cleanup, client.ObjectKeyFromObject(&w.Instance.Pod), &p); err == nil && p.UID == w.Instance.Pod.UID && p.DeletionTimestamp == nil {
 			result = errors.Join(result, e.removeHold(cleanup, w))
 		}
 	}()
@@ -200,11 +179,11 @@ func (e *Engine) stopInstance(ctx context.Context, w *Workload) (result error) {
 		}
 	}
 	for _, v := range w.Volumes {
-		if e.State.Options.Precopy && (v.Precopy == nil || (!v.Precopy.Ready && !v.Precopy.Converged)) {
+		if e.State.Options.Precopy && !v.PrecopySkipped && (v.Precopy == nil || !v.Precopy.Ready) {
 			return errors.New("全部 PVC 预同步策略完成后才允许停写")
 		}
 		view := volumeView(w, v)
-		if err := e.copyBindings(ctx, view); err != nil {
+		if err := e.ValidateBindings(ctx, view); err != nil {
 			return err
 		}
 		if !online {
@@ -213,10 +192,13 @@ func (e *Engine) stopInstance(ctx context.Context, w *Workload) (result error) {
 		if _, err := e.liveInstance(ctx, w); err != nil {
 			return err
 		}
-		if released, err := e.copyConsumersReleased(ctx, view, original.UID); err != nil {
+		if blockers, err := e.copyConsumers(ctx, view, map[types.UID]bool{original.UID: true}); err != nil {
 			return err
-		} else if !released {
-			return errors.New("复制助手或目标卷消费者未释放")
+		} else if len(blockers) > 0 {
+			return fmt.Errorf("拒绝停止源服务，%s", copyBlockerMessage(view, blockers))
+		}
+		if err := e.checkVolumeMounts(ctx, view); err != nil {
+			return err
 		}
 	}
 	if online {
@@ -234,50 +216,62 @@ func (e *Engine) stopInstance(ctx context.Context, w *Workload) (result error) {
 	if err := e.ensureHold(ctx, w); err != nil {
 		return err
 	}
-	var pod corev1.Pod
-	err := e.Client.Get(ctx, client.ObjectKeyFromObject(&w.Instance.Pod), &pod)
-	if err == nil {
-		if pod.UID != w.Instance.Pod.UID || pod.Spec.NodeName != e.State.Source.Name {
-			return errors.New("源实例已替换")
-		}
-		if pod.DeletionTimestamp == nil {
-			if !podReady(&pod) {
-				return errors.New("源实例已不 Ready")
-			}
-			w.Instance.EvictionRequestedAt = time.Now().UTC()
-			if err = e.checkpoint(); err != nil {
-				return err
-			}
-			eviction := &policyv1.Eviction{ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace}, DeleteOptions: &metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pod.UID}}}
-			if err = e.Client.SubResource("eviction").Create(ctx, &pod, eviction); err != nil {
-				return err
-			}
-			w.Instance.EvictedAt = time.Now().UTC()
-			if err = e.checkpoint(); err != nil {
-				return err
-			}
-		}
-	} else if !apierrors.IsNotFound(err) {
-		return err
-	} else if w.Instance.EvictionRequestedAt.IsZero() {
-		return errors.New("原实例在驱逐前消失，保留现场")
-	}
-	if err = e.wait(ctx, "原实例正常退出", func(ctx context.Context) (bool, error) {
-		var p corev1.Pod
-		err := e.Client.Get(ctx, client.ObjectKeyFromObject(&w.Instance.Pod), &p)
-		if apierrors.IsNotFound(err) {
-			return true, nil
-		}
-		return false, err
-	}); err != nil {
+	pod, rv, err := e.evictionSnapshot(ctx, w)
+	if err != nil {
 		return err
 	}
-	if err = e.instanceStopped(ctx, w); err != nil {
+	online = pod != nil && pod.DeletionTimestamp == nil
+	if !online && (w.Instance.EvictionResourceVersion == "" || w.Instance.EvictionRequestedAt.IsZero()) {
+		return errors.New("原实例在驱逐前消失或正在删除，保留现场")
+	}
+	if online {
+		w.Instance.EvictionResourceVersion = rv
+	}
+	watchCtx, cancel := context.WithTimeout(ctx, e.State.Options.WaitTimeout)
+	defer cancel()
+	events, watchErr := e.watchExit(watchCtx, w)
+	if watchErr != nil {
+		return watchErr
+	}
+	defer events.Stop()
+	if online {
+		ready := podReady(pod)
+		if e.requiresReadySource(w) && !ready {
+			return errors.New("源实例已不 Ready")
+		}
+		w.Instance.EvictionRequestedAt = time.Now().UTC()
+		if err = e.checkpoint(); err != nil {
+			return err
+		}
+		eviction := &policyv1.Eviction{ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace}, DeleteOptions: &metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pod.UID}}}
+		if err = e.Client.SubResource("eviction").Create(ctx, pod, eviction); err != nil {
+			// A definitive authorization/PDB rejection cannot have evicted this Pod.
+			// Keep the hold on a timeout, where the API result is unknown.
+			if apierrors.IsForbidden(err) || apierrors.IsTooManyRequests(err) {
+				w.Instance.EvictionRequestedAt = time.Time{}
+				w.Instance.EvictionResourceVersion = ""
+			}
+			return err
+		}
+		w.Instance.EvictedAt = time.Now().UTC()
+		if err = e.checkpoint(); err != nil {
+			return err
+		}
+	}
+	if err = e.waitForExit(watchCtx, w, events); err != nil {
 		return err
 	}
 	w.Instance.StoppedAt = time.Now().UTC()
+	if err = e.instanceStopped(ctx, w); err != nil {
+		w.Instance.StoppedAt = time.Time{}
+		return err
+	}
 	w.Phase = phaseStopped
-	return e.checkpoint()
+	if err := e.checkpoint(); err != nil {
+		return err
+	}
+	e.observe(progress.Event{Level: progress.Info, Kind: "message", Stage: "stop-writes", Resource: workloadKey(w), Message: "已确认源实例退出，后续执行最终同步和校验", Fields: map[string]string{"sourceStopped": "true", "pod": w.Instance.Pod.Name}})
+	return nil
 }
 
 func (e *Engine) startInstance(ctx context.Context, w *Workload) error {
@@ -293,11 +287,13 @@ func (e *Engine) startInstance(ctx context.Context, w *Workload) error {
 	ownerUID := w.UID
 	if rs := w.Instance.ReplicaSet; rs != nil {
 		ownerUID = rs.UID
-		if w.Instance.ReplacementName == "" {
-			w.Instance.ReplacementName = holdName(e.State, w)
-			if err := e.checkpoint(); err != nil {
-				return err
-			}
+		expectedName := replacementName(e.State, w)
+		if w.Instance.ReplacementName != "" && w.Instance.ReplacementName != expectedName {
+			return errors.New("替换实例名称不符合本次 ReplicaSet 命名规则")
+		}
+		w.Instance.ReplacementName = expectedName
+		if err := e.checkpoint(); err != nil {
+			return err
 		}
 		name = w.Instance.ReplacementName
 		var pod corev1.Pod
@@ -312,15 +308,19 @@ func (e *Engine) startInstance(ctx context.Context, w *Workload) error {
 			if pod.Spec.NodeSelector == nil {
 				pod.Spec.NodeSelector = map[string]string{}
 			}
-			pod.Spec.NodeSelector[hostnameLabel] = e.State.Target.Name
+			pod.Spec.NodeSelector[hostnameLabel] = e.State.Target.Hostname
 			if err = e.Client.Create(ctx, &pod); err != nil {
 				return err
 			}
 		} else if err != nil {
 			return err
 		}
-		if !ownedBy(&pod, rs.UID) || pod.Labels[labelKey] != e.State.ID || pod.Spec.NodeSelector[hostnameLabel] != e.State.Target.Name {
+		if !ownedBy(&pod, rs.UID) || pod.Labels[labelKey] != e.State.ID || pod.Spec.NodeSelector[hostnameLabel] != e.State.Target.Hostname {
 			return errors.New("目标替换 Pod 不属于本次迁移")
+		}
+	} else if len(w.Volumes) == 0 {
+		if err := e.createTargetStatefulSetPod(ctx, w); err != nil {
+			return err
 		}
 	} else {
 		if err := e.removeHold(ctx, w); err != nil {
@@ -349,12 +349,80 @@ func (e *Engine) startInstance(ctx context.Context, w *Workload) error {
 	return e.checkpoint()
 }
 
+func (e *Engine) createTargetStatefulSetPod(ctx context.Context, w *Workload) error {
+	var pod corev1.Pod
+	err := e.Client.Get(ctx, types.NamespacedName{Namespace: w.Namespace, Name: w.Instance.Pod.Name}, &pod)
+	if apierrors.IsNotFound(err) {
+		pod = buildTargetStatefulSetPod(e.State, w)
+		if err = e.Client.Create(ctx, &pod); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	if !ownedBy(&pod, w.UID) || pod.UID == w.Instance.Pod.UID || pod.Labels[labelKey] != e.State.ID || pod.Spec.NodeSelector[hostnameLabel] != e.State.Target.Hostname {
+		return errors.New("目标替换 Pod 不属于本次迁移")
+	}
+	return nil
+}
+
+func buildTargetStatefulSetPod(s *State, w *Workload) corev1.Pod {
+	template := w.Instance.StatefulSetSpec.Template.DeepCopy()
+	if template.Labels == nil {
+		template.Labels = map[string]string{}
+	}
+	for _, key := range []string{
+		appsv1.StatefulSetPodNameLabel,
+		appsv1.PodIndexLabel,
+		appsv1.ControllerRevisionHashLabelKey,
+	} {
+		if value := w.Instance.Pod.Labels[key]; value != "" {
+			template.Labels[key] = value
+		}
+	}
+	if template.Labels[appsv1.StatefulSetPodNameLabel] == "" {
+		template.Labels[appsv1.StatefulSetPodNameLabel] = w.Instance.Pod.Name
+	}
+	template.Labels[labelKey] = s.ID
+
+	spec := template.Spec
+	if spec.Hostname == "" {
+		if w.Instance.Pod.Spec.Hostname != "" {
+			spec.Hostname = w.Instance.Pod.Spec.Hostname
+		} else {
+			spec.Hostname = w.Instance.Pod.Name
+		}
+	}
+	if spec.Subdomain == "" {
+		if w.Instance.Pod.Spec.Subdomain != "" {
+			spec.Subdomain = w.Instance.Pod.Spec.Subdomain
+		} else {
+			spec.Subdomain = w.Instance.StatefulSetSpec.ServiceName
+		}
+	}
+	if spec.NodeSelector == nil {
+		spec.NodeSelector = map[string]string{}
+	}
+	spec.NodeSelector[hostnameLabel] = s.Target.Hostname
+
+	return corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            w.Instance.Pod.Name,
+			Namespace:       w.Namespace,
+			Labels:          template.Labels,
+			Annotations:     template.Annotations,
+			OwnerReferences: []metav1.OwnerReference{*metav1.GetControllerOf(&w.Instance.Pod)},
+		},
+		Spec: spec,
+	}
+}
+
 func (e *Engine) waitInstanceReplicas(ctx context.Context, w *Workload) error {
-	return e.wait(ctx, "同组全部副本 Ready", func(ctx context.Context) (bool, error) {
+	return e.Wait(ctx, "同组全部副本 Ready", func(ctx context.Context) (bool, error) {
 		if err := e.instanceController(ctx, w); err != nil {
 			return false, err
 		}
-		pods, err := e.workloadPods(ctx, w)
+		pods, err := e.WorkloadPods(ctx, w)
 		if err != nil {
 			return false, err
 		}
@@ -373,6 +441,25 @@ func (e *Engine) waitInstanceReplicas(ctx context.Context, w *Workload) error {
 }
 
 func (e *Engine) applyInstances(ctx context.Context) error {
+	var namespaces []string
+	completed := make(map[string]bool)
+	for _, w := range e.State.Workloads {
+		if len(w.Volumes) == 0 {
+			continue
+		}
+		// A verified volume can still need the mover for a mount scan.
+		needsTools := pendingCopy(w) || (e.State.Options.MoverPullSecret == "" && slices.ContainsFunc(w.Volumes, needsScan))
+		if w.Phase != phaseStarted && needsTools {
+			namespaces = append(namespaces, w.Namespace)
+		} else {
+			completed[w.Namespace] = true
+		}
+	}
+	for ns := range completed {
+		if !slices.Contains(namespaces, ns) {
+			e.WarnIfRegistrySecretRemains(ctx, ns)
+		}
+	}
 	if e.State.Phase == phaseValidated && e.State.SourceRestored {
 		return e.Verify(ctx)
 	}
@@ -385,8 +472,25 @@ func (e *Engine) applyInstances(ctx context.Context) error {
 	if err := e.guard(ctx, true); err != nil {
 		return err
 	}
+	if err := e.stage(ctx, "node-preflight", "", e.checkNodeAccess); err != nil {
+		return err
+	}
+	return e.WithRegistrySecrets(ctx, namespaces, e.LoadRegistryAuth, e.migrateInstances)
+}
+
+func (e *Engine) migrateInstances(ctx context.Context) error {
+	if inspector, ok := e.Hosts.(*podInspector); ok && HasPendingVolumes(e.State) {
+		if err := inspector.cleanup(ctx); err != nil {
+			return err
+		}
+	}
 	if err := e.claimNodes(ctx); err != nil {
 		return err
+	}
+	if len(e.State.TargetLabelPatches) > 0 {
+		if err := e.stage(ctx, "target-labels", "", e.applyTargetLabels); err != nil {
+			return err
+		}
 	}
 	for _, step := range []struct {
 		name string
@@ -398,11 +502,6 @@ func (e *Engine) applyInstances(ctx context.Context) error {
 	}
 	if e.Copier == nil && HasPendingVolumes(e.State) {
 		return errors.New("复制执行器未初始化")
-	}
-	if _, external := e.Copier.(*processCopier); external && HasPendingVolumes(e.State) {
-		if err := CheckCopyTool(ctx, e.State.Options); err != nil {
-			return err
-		}
 	}
 	for _, w := range e.State.Workloads {
 		if err := e.instanceController(ctx, w); err != nil {
@@ -420,14 +519,22 @@ func (e *Engine) applyInstances(ctx context.Context) error {
 	if err := e.cordonSource(ctx); err != nil {
 		return err
 	}
-	for _, w := range e.State.Workloads {
+	for index, w := range e.State.Workloads {
 		if w.Phase == phaseStarted {
 			if err := e.validateInstance(ctx, w); err != nil {
 				return err
 			}
 			continue
 		}
+		instanceStarted := time.Now()
 		e.logf("逐实例迁移 resource=%s phase=%s volumes=%d", workloadKey(w), w.Phase, len(w.Volumes))
+		completed := 0
+		for _, recorded := range e.State.Workloads {
+			if recorded.Phase == phaseStarted {
+				completed++
+			}
+		}
+		e.observe(progress.Event{Level: progress.Info, Kind: "instance-start", Resource: workloadKey(w), Message: "开始处理实例", Fields: map[string]string{"index": strconv.Itoa(index + 1), "total": strconv.Itoa(len(e.State.Workloads)), "completed": strconv.Itoa(completed), "volumes": strconv.Itoa(len(w.Volumes)), "phase": w.Phase, "pod": w.Instance.Pod.Name}})
 		if err := e.refreshOnlinePrecopy(ctx, w); err != nil {
 			return err
 		}
@@ -492,6 +599,13 @@ func (e *Engine) applyInstances(ctx context.Context) error {
 				return err
 			}
 		}
+		completed = 0
+		for _, recorded := range e.State.Workloads {
+			if recorded.Phase == phaseStarted {
+				completed++
+			}
+		}
+		e.observe(progress.Event{Level: progress.Info, Kind: "instance-complete", Resource: workloadKey(w), Message: "实例迁移完成，目标已就绪", Fields: map[string]string{"index": strconv.Itoa(index + 1), "total": strconv.Itoa(len(e.State.Workloads)), "completed": strconv.Itoa(completed), "elapsed": time.Since(instanceStarted).Round(time.Second).String()}})
 	}
 	if err := e.validateInstances(ctx); err != nil {
 		return err
@@ -518,14 +632,44 @@ func (e *Engine) validateInstance(ctx context.Context, w *Workload) error {
 		name = w.Instance.ReplacementName
 	}
 	var pod corev1.Pod
-	if err := e.Client.Get(ctx, types.NamespacedName{Namespace: w.Namespace, Name: name}, &pod); err != nil {
+	err := e.Client.Get(ctx, types.NamespacedName{Namespace: w.Namespace, Name: name}, &pod)
+	// 完成后的替换实例可能已被控制器正常轮换（滚动更新/探针重建），点身份消失或重建
+	// 不等于迁移成果丢失；此时按控制器副本健康与源节点清空校验，而不是拒绝 resume。
+	replaced := err != nil && apierrors.IsNotFound(err) && w.Instance.ReplacementName != ""
+	if err != nil && !replaced {
 		return err
 	}
-	if pod.UID != w.Instance.ReplacementUID || !podReady(&pod) || pod.Spec.NodeName != e.State.Target.Name {
-		return errors.New("完成实例的 UID/就绪/节点改变")
+	if err == nil {
+		if !podReady(&pod) || pod.Spec.NodeName != e.State.Target.Name || pod.UID == w.Instance.Pod.UID {
+			return errors.New("完成实例的 UID/就绪/节点改变")
+		}
+		if pod.UID != w.Instance.ReplacementUID {
+			if w.Kind == kindStatefulSet && ownedBy(&pod, w.UID) {
+				replaced = true
+			} else {
+				return errors.New("完成实例的 UID/就绪/节点改变")
+			}
+		}
+	}
+	if replaced {
+		pods, err := e.WorkloadPods(ctx, w)
+		if err != nil {
+			return err
+		}
+		for i := range pods {
+			p := &pods[i]
+			if terminalPod(p) {
+				continue
+			}
+			if p.Spec.NodeName == e.State.Source.Name {
+				return errors.New("替换实例已被更换，但工作负载仍有副本运行在源节点")
+			}
+		}
+		e.logf("记录的替换实例 %s 已被控制器更换，按控制器副本与源节点清空校验通过", name)
+		e.observe(progress.Event{Level: progress.Info, Kind: "message", Resource: workloadKey(w), Message: "记录的替换 Pod 已被控制器轮换；按控制器副本健康和源节点清空复核通过", Fields: map[string]string{"pod": name}})
 	}
 	for _, v := range w.Volumes {
-		if v.Phase != phaseStarted || !validDigest(v.SourceDigest) || !validDigest(v.TargetDigest) || *v.SourceDigest != *v.TargetDigest {
+		if v.Phase != phaseStarted || !verifiedRecord(e.State, v) {
 			return errors.New("完成实例缺少全部卷校验")
 		}
 		var pvc corev1.PersistentVolumeClaim
@@ -547,7 +691,7 @@ func (e *Engine) validateInstance(ctx context.Context, w *Workload) error {
 			if pv.UID != saved.UID || pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
 				return errors.New("新/旧 PV 身份或 Retain 改变")
 			}
-			if saved == v.TargetPV && (!pvOnNode(&pv, e.State.Target.Name) || pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.UID != pvc.UID) {
+			if saved == v.TargetPV && (!pvOnNode(&pv, e.State.Target.Hostname) || pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.UID != pvc.UID) {
 				return errors.New("目标 PV 节点/claimRef 改变")
 			}
 		}

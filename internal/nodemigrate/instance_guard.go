@@ -30,12 +30,25 @@ func holdMessage(s *State, w *Workload) string {
 
 func celString(value string) string { b, _ := json.Marshal(value); return string(b) }
 
+func guardedClaims(w *Workload) []string {
+	claims := make([]string, 0, len(w.Volumes)*2)
+	for _, v := range w.Volumes {
+		claims = append(claims, v.PVC.Name, v.TemporaryPVC)
+	}
+	return claims
+}
+
 func (e *Engine) holdObjects(w *Workload) (*admissionv1.ValidatingAdmissionPolicy, *admissionv1.ValidatingAdmissionPolicyBinding) {
 	name := holdName(e.State, w)
 	metadata := metav1.ObjectMeta{Name: name, Labels: map[string]string{labelKey: e.State.ID}}
 	podMatch := "object.metadata.name == " + celString(w.Instance.Pod.Name)
 	if rs := w.Instance.ReplicaSet; rs != nil {
 		podMatch = "has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(r, has(r.controller) && r.controller && r.uid == " + celString(string(rs.UID)) + ")"
+	}
+	if claims := guardedClaims(w); len(claims) > 0 {
+		// Protect both ends from other writers until verification and rebinding finish.
+		b, _ := json.Marshal(claims)
+		podMatch += " || (has(object.spec.volumes) && object.spec.volumes.exists(v, has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName in " + string(b) + "))"
 	}
 	match := "(request.resource.resource == 'pods' && (" + podMatch + "))"
 	var claims []string
@@ -127,10 +140,32 @@ func (e *Engine) ensureHold(ctx context.Context, w *Workload) error {
 		return err
 	}
 	e.logf("验证全部 API Server 的准入保护 resource=%s endpoints=%d", workloadKey(w), len(clients))
-	return e.wait(ctx, "验证逐实例准入保护实际生效", func(ctx context.Context) (bool, error) {
-		probes := []client.Object{&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: w.Instance.Pod.Name, Namespace: w.Namespace, OwnerReferences: append([]metav1.OwnerReference(nil), w.Instance.Pod.OwnerReferences...)}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "probe", Image: e.State.Options.HelperImage}}, RestartPolicy: corev1.RestartPolicyNever}}}
+	return e.Wait(ctx, "验证逐实例准入保护实际生效", func(ctx context.Context) (bool, error) {
+		container := corev1.Container{
+			Name: "probe", Image: e.State.Options.HelperImage,
+			Resources: serviceResourceFor("helper", e.State.Options.HelperResources),
+		}
+		probes := []client.Object{&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: w.Instance.Pod.Name, Namespace: w.Namespace, OwnerReferences: w.Instance.Pod.OwnerReferences},
+			Spec: corev1.PodSpec{
+				ImagePullSecrets: e.State.RegistrySecrets(e.State.Options.HelperPullSecret),
+				Containers:       []corev1.Container{container},
+				RestartPolicy:    corev1.RestartPolicyNever,
+			},
+		}}
 		for _, v := range w.Volumes {
 			probes = append(probes, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: v.PVC.Name, Namespace: w.Namespace}, Spec: claimSpec(&v.PVC, "")})
+		}
+		for _, claim := range guardedClaims(w) {
+			probes = append(probes, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "km-claim-probe-", Namespace: w.Namespace},
+				Spec: corev1.PodSpec{
+					RestartPolicy:    corev1.RestartPolicyNever,
+					ImagePullSecrets: e.State.RegistrySecrets(e.State.Options.HelperPullSecret),
+					Containers:       []corev1.Container{container},
+					Volumes:          []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim}}}},
+				},
+			})
 		}
 		for _, server := range clients {
 			for _, probe := range probes {
@@ -191,7 +226,7 @@ func (e *Engine) removeHold(ctx context.Context, w *Workload) error {
 		if err = e.Client.Delete(ctx, item.obj, &client.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &item.uid, ResourceVersion: &rv}}); err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}
-		if err = e.wait(ctx, "移除实例准入保护", func(ctx context.Context) (bool, error) {
+		if err = e.Wait(ctx, "移除实例准入保护", func(ctx context.Context) (bool, error) {
 			err := e.Client.Get(ctx, types.NamespacedName{Name: name}, item.obj)
 			if apierrors.IsNotFound(err) {
 				return true, nil

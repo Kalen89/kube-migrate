@@ -38,5 +38,8 @@ jobs:
         run: make check
       - name: Run integration tests with race detection
         run: go test -race -shuffle=on -count=1 -tags=integration ./...
-      - name: Build both Linux architectures
-        run: make release
+      - name: Build Linux binaries and E2E suite
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -trimpath -o bin/kube-migrate-linux-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o bin/kube-migrate-linux-arm64 .
+          make e2e

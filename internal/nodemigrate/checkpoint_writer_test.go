@@ -13,14 +13,14 @@ func TestCheckpointWriterCoalescesObservationsAndPersistsTransactions(t *testing
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "state.json")
 	s := &State{ID: "operation", Phase: phasePlanned, Options: Options{Kubeconfig: "private-credential-path"}, Workloads: []*Workload{{Instance: &Instance{}, Volumes: []*Volume{{Phase: phasePrepared}}}}}
-	save := NewCheckpointWriter(path)
+	save := NewCheckpointWriter(path, nil)
 	require.NoError(t, save(s))
 	initial, err := os.Stat(path)
 	require.NoError(t, err)
 	privateBefore, err := os.ReadFile(path)
 	require.NoError(t, err)
 
-	s.ActiveStage = &StageEvent{Stage: "source-digest", Status: "running"}
+	s.ActiveStage = &StageEvent{Stage: "parallel-digests", Status: "running"}
 	s.Events = append(s.Events, StageEvent{Stage: "final-sync", Status: "succeeded"})
 	require.NoError(t, save(s))
 	observed, err := os.Stat(path)
@@ -31,7 +31,7 @@ func TestCheckpointWriterCoalescesObservationsAndPersistsTransactions(t *testing
 	require.Equal(t, privateBefore, privateAfter)
 	report, err := os.ReadFile(path + ".report.json")
 	require.NoError(t, err)
-	require.Contains(t, string(report), "source-digest")
+	require.Contains(t, string(report), "parallel-digests")
 	require.Contains(t, string(report), "final-sync")
 	require.NotContains(t, string(report), "private-credential-path")
 
@@ -49,7 +49,7 @@ func TestCheckpointWriterCoalescesObservationsAndPersistsTransactions(t *testing
 	require.NotNil(t, persisted.ActiveStage)
 
 	// The standalone API always writes, even if only observations have changed.
-	s.Events = append(s.Events, StageEvent{Stage: "target-digest", Status: "succeeded"})
+	s.Events = append(s.Events, StageEvent{Stage: "parallel-digests", Status: "succeeded"})
 	require.NoError(t, SaveState(path, s))
 	alwaysWritten, err := os.Stat(path)
 	require.NoError(t, err)
@@ -60,7 +60,7 @@ func TestCheckpointWriterPrivateFailureDoesNotPublishOrAdvanceCache(t *testing.T
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "state.json")
 	s := &State{ID: "operation", Phase: phasePlanned}
-	save := NewCheckpointWriter(path)
+	save := NewCheckpointWriter(path, nil)
 	require.NoError(t, save(s))
 	before, err := os.ReadFile(path + ".report.json")
 	require.NoError(t, err)
@@ -86,17 +86,25 @@ func TestCheckpointWriterPrivateFailureDoesNotPublishOrAdvanceCache(t *testing.T
 	require.Contains(t, string(report), "should-not-publish")
 }
 
-func TestCheckpointWriterReportFailureInvalidatesEarlierFingerprint(t *testing.T) {
+func TestCheckpointWriterReportFailureWarnsAndRecovers(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "state.json")
 	s := &State{ID: "operation", Phase: phasePlanned}
-	save := NewCheckpointWriter(path)
+	var warnings []error
+	save := NewCheckpointWriter(path, func(err error) { warnings = append(warnings, err) })
 	require.NoError(t, save(s))
 	reportPath := path + ".report.json"
 	require.NoError(t, os.Remove(reportPath))
 	require.NoError(t, os.Mkdir(reportPath, 0o700))
 	s.Phase = phaseValidated
-	require.ErrorContains(t, save(s), "检查点已保存")
+	require.NoError(t, save(s))
+	require.NoError(t, save(s))
+	require.Len(t, warnings, 1)
+	private, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var saved State
+	require.NoError(t, json.Unmarshal(private, &saved))
+	require.Equal(t, phaseValidated, saved.Phase)
 	before, err := os.Stat(path)
 	require.NoError(t, err)
 	// Private persistence succeeded but the report failed. Returning to the old
@@ -104,6 +112,7 @@ func TestCheckpointWriterReportFailureInvalidatesEarlierFingerprint(t *testing.T
 	s.Phase = phasePlanned
 	require.NoError(t, os.Remove(reportPath))
 	require.NoError(t, save(s))
+	require.FileExists(t, reportPath)
 	after, err := os.Stat(path)
 	require.NoError(t, err)
 	require.False(t, os.SameFile(before, after))

@@ -1,14 +1,16 @@
-# 镜像地址需替换为实际内网仓库。归档按执行机架构选择。
+# 用现场已有的 HTTPS 仓库及项目路径替换示例值，不要填写协议或账号密码。
+registry:
+  repository: registry.example.com/migration
+  insecureSkipVerify: false
+  # 匿名仓库省略 auth。使用账号密码时，用下方配置替换 Docker 登录凭据。
+  auth: {dockerConfig: true}
+  # auth:
+  #   username: kube-migrate
+  #   password: "replace-with-registry-password"
+
 excludeNamespaces: [kube-system]
-pvConcurrency: 1
-precopy: true
-precopyRounds: 3
-precopyThreshold: 0s
-rsyncBandwidthLimit: 0
-pvMigrateArchive: /opt/kube-node-migrate/pv-migrate_v3.7.0_linux_x86_64.tar.gz
-helper:
-  image: registry.example.com/migration/busybox:1.36.1
-sshd:
-  image: registry.example.com/migration/pv-migrate-sshd:v3.7.0
-rsync:
-  image: registry.example.com/migration/pv-migrate-rsync:v3.7.0
+precopy:
+  enabled: true
+  rounds: 1
+  threshold: 0s
+rsyncBandwidthLimit: 262144

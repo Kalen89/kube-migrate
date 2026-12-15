@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Kalen89/kube-node-migrate/internal/filesystem"
+	"github.com/Kalen89/kube-migrate/internal/filesystem"
 	"github.com/stretchr/testify/require"
 )
 

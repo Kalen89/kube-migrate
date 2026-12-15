@@ -16,7 +16,7 @@ import (
 )
 
 func reconcileAnnotation(s *State, w *Workload) string {
-	return "kube-node-migrate.io/reconcile-" + strings.TrimPrefix(holdName(s, w), "km-move-")
+	return "kube-migrate.io/reconcile-" + strings.TrimPrefix(holdName(s, w), "km-move-")
 }
 
 // A CREATE hold can put the controller in exponential backoff. Deleting the

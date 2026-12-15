@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -28,39 +27,17 @@ func TestPodRequestsAccountsForInitSidecarsAndOverhead(t *testing.T) {
 }
 
 func TestCapacityBlocksBeforeAnyServiceIsStopped(t *testing.T) {
-	e, w, _ := fixture(t)
+	e, w := singleVolumeInstanceFixture(t)
 	var pod corev1.Pod
 	key := types.NamespacedName{Namespace: w.Namespace, Name: "db-0"}
 	require.NoError(t, e.Client.Get(t.Context(), key, &pod))
 	pod.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("33Gi")}
 	require.NoError(t, e.Client.Update(t.Context(), &pod))
-	require.ErrorContains(t, applyLegacyComponents(e, t.Context(), true), "目标容量不足")
+	w.Instance.Pod = *pod.DeepCopy()
+	require.ErrorContains(t, e.Apply(t.Context(), true), "目标容量不足")
 	require.Equal(t, phasePlanned, w.Phase)
 	require.NoError(t, e.Client.Get(t.Context(), key, &pod))
 	require.Equal(t, "old", pod.Spec.NodeName)
-}
-
-func TestLegacyPlanLabelsAreReviewableAndAppliedOnlyDuringExecution(t *testing.T) {
-	e, w, o := appPlacementFixture(t)
-	// Use the same selector as the current demo, without changing the Node.
-	var app appsv1.Deployment
-	require.NoError(t, e.Client.Get(t.Context(), types.NamespacedName{Namespace: w.Namespace, Name: w.Name}, &app))
-	app.Spec.Template.Spec.NodeSelector[MigrationLabel] = "true"
-	require.NoError(t, e.Client.Update(t.Context(), &app))
-	s, err := e.legacyPlan(t.Context(), o)
-	require.NoError(t, err)
-	require.Equal(t, "true", s.Options.TargetLabels[MigrationLabel])
-	var target corev1.Node
-	require.NoError(t, e.Client.Get(t.Context(), types.NamespacedName{Name: "new"}, &target))
-	require.NotContains(t, target.Labels, MigrationLabel)
-	require.NoError(t, e.ensureTargetLabels(t.Context()))
-	require.NoError(t, e.Client.Get(t.Context(), types.NamespacedName{Name: "new"}, &target))
-	require.Equal(t, "true", target.Labels[MigrationLabel])
-	require.NotContains(t, target.Labels, "migration-demo-source")
-	require.NoError(t, e.ensureTargetLabels(t.Context()))
-	target.Labels[MigrationLabel] = "false"
-	require.NoError(t, e.Client.Update(t.Context(), &target))
-	require.ErrorContains(t, e.ensureTargetLabels(t.Context()), "拒绝覆盖")
 }
 
 func TestTargetLabelsNeverCopyIdentityAndConflicts(t *testing.T) {

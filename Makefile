@@ -6,14 +6,30 @@ COMMIT := $(COMMIT)
 BUILD_TIME := $(BUILD_TIME)
 LDFLAGS = -s -w -X 'main.version=$(VERSION) (commit=$(COMMIT) built=$(BUILD_TIME))'
 
-.PHONY: build helpers test test-integration check release bundle
+.PHONY: build images mover-images assets test test-integration test-bundled e2e check release bundle
 
-build: helpers
-	$(GO) build -trimpath -ldflags "$(LDFLAGS)" -o bin/kube-node-migrate .
+# Supplied once on the build host; no tool downloads occur during migration.
+IMAGE_ARCHIVE_DIR ?= $(CURDIR)/bin/images
+DOCKER_HUB_MIRROR ?=
+BUILD_ARCH ?= $(shell $(GO) env GOARCH)
+MOVER_IMAGE = docker.io/hardys99/kube-migrate-mover:v0.4.0
 
-helpers:
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 $(GO) build -trimpath -ldflags '-s -w' -o bin/kube-node-fs-linux-amd64 ./tools/kube-node-fs
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags '-s -w' -o bin/kube-node-fs-linux-arm64 ./tools/kube-node-fs
+build: assets
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(BUILD_ARCH) GOAMD64=v1 $(GO) build -buildvcs=false -tags bundled -trimpath -ldflags "$(LDFLAGS)" -o bin/kube-migrate .
+
+images: mover-images
+	$(GO) run ./tools/embed-tools --fetch-images --image-archive-dir '$(IMAGE_ARCHIVE_DIR)' --docker-hub-mirror '$(DOCKER_HUB_MIRROR)'
+
+mover-images:
+	mkdir -p '$(IMAGE_ARCHIVE_DIR)'
+	docker buildx build --platform linux/amd64 --tag '$(MOVER_IMAGE)' --load -f tools/kube-migrate-mover/Dockerfile .
+	docker image save --output '$(IMAGE_ARCHIVE_DIR)/image-mover-amd64.tar' '$(MOVER_IMAGE)'
+	docker buildx build --platform linux/arm64 --tag '$(MOVER_IMAGE)' --load -f tools/kube-migrate-mover/Dockerfile .
+	docker image save --output '$(IMAGE_ARCHIVE_DIR)/image-mover-arm64.tar' '$(MOVER_IMAGE)'
+	$(GO) run ./tools/embed-tools --stamp-mover-images --image-archive-dir '$(IMAGE_ARCHIVE_DIR)'
+
+assets:
+	$(GO) run ./tools/embed-tools --image-archive-dir '$(IMAGE_ARCHIVE_DIR)'
 
 test:
 	$(GO) test -race ./...
@@ -21,15 +37,21 @@ test:
 test-integration:
 	$(GO) test -race -tags=integration ./...
 
+test-bundled: assets
+	$(GO) test -race -tags=bundled,integration ./...
+
+# Compile only. The standalone test runs against an explicit cluster and release binary.
+e2e:
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(BUILD_ARCH) GOAMD64=v1 $(GO) test -c -tags=e2e -trimpath -ldflags '-s -w' -o bin/kube-migrate-e2e-linux-$(BUILD_ARCH) ./tools/e2e
+
 check:
 	@files="$$(gofmt -l main.go cmd internal tools)"; test -z "$$files" || { printf 'Run gofmt on:\n%s\n' "$$files"; exit 1; }
 	$(GO) vet ./...
 
-release: helpers
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o bin/kube-node-migrate-linux-amd64 .
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o bin/kube-node-migrate-linux-arm64 .
+release: assets
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 $(GO) build -buildvcs=false -tags bundled -trimpath -ldflags "$(LDFLAGS)" -o bin/kube-migrate-linux-amd64 .
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -buildvcs=false -tags bundled -trimpath -ldflags "$(LDFLAGS)" -o bin/kube-migrate-linux-arm64 .
+	$(GO) run ./tools/check-bundle --single-files --version '$(VERSION)' --commit '$(COMMIT)' --built '$(BUILD_TIME)'
 
-# Offline dependencies are supplied by the release builder, never downloaded by a migration.
-PV_MIGRATE_DIR ?= $(CURDIR)/bin
 bundle: release
-	$(GO) run ./tools/check-bundle --pv-migrate-dir '$(PV_MIGRATE_DIR)' --version '$(VERSION)' --commit '$(COMMIT)' --built '$(BUILD_TIME)'
+	$(GO) run ./tools/check-bundle --version '$(VERSION)' --commit '$(COMMIT)' --built '$(BUILD_TIME)'

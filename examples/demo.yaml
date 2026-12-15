@@ -34,7 +34,7 @@ spec:
     spec:
       containers:
         - name: app
-          image: docker.io/rancher/mirrored-library-busybox:1.36.1
+          image: docker.io/library/busybox:1.36.1
           # Verification data is written once by the operator before migration.
           # Never recreate it on startup: an empty destination must fail verification.
           command: [sh, -c, 'exec sleep 86400']

@@ -9,43 +9,35 @@ import (
 	"net"
 	"slices"
 	"sort"
-	"strings"
+	"strconv"
 	"time"
+
+	"github.com/Kalen89/kube-migrate/internal/progress"
 
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const operationRandomBytes = 8
 
 // Plan inventories every active source Pod. Unsupported objects block the plan.
 func (e *Engine) Plan(ctx context.Context, options Options) (*State, error) {
-	if options.Mode != "" && options.Mode != ModeWorkloads {
-		return nil, errors.New("工具只迁移业务 Pod/PVC，节点替换及下线由用户处理")
+	if err := ValidatePlanOptions(options); err != nil {
+		return nil, err
 	}
-	if options.SourcePolicy != "" || len(options.TargetLabels) != 0 {
-		return nil, errors.New("节点处置策略和节点标签修改已移除，请由用户单独配置")
+	if options.Pod != "" && options.Source == "" {
+		if err := options.InferPodSource(ctx, e.Client); err != nil {
+			return nil, err
+		}
 	}
-	options.Mode = ModeWorkloads
 	options.ExcludeNamespaces = append([]string{systemNamespace}, options.ExcludeNamespaces...)
 	sort.Strings(options.ExcludeNamespaces)
 	options.ExcludeNamespaces = slices.Compact(options.ExcludeNamespaces)
-	return e.plan(ctx, options)
-}
-
-func (e *Engine) plan(ctx context.Context, options Options) (*State, error) {
-	if options.Mode != ModeWorkloads || options.SourcePolicy != "" || len(options.TargetLabels) != 0 {
-		return nil, errors.New("只支持业务 Pod/PVC 迁移计划")
-	}
-	if err := ValidateOptions(options); err != nil {
-		return nil, err
-	}
 	normalizeServiceResources(&options)
-	if options.Source == "" || options.Target == "" || options.Source == options.Target {
-		return nil, errors.New("必须指定两个不同的 --source / --target 节点")
-	}
 	var source, target corev1.Node
 	if err := e.Client.Get(ctx, types.NamespacedName{Name: options.Source}, &source); err != nil {
 		return nil, err
@@ -53,7 +45,7 @@ func (e *Engine) plan(ctx context.Context, options Options) (*State, error) {
 	if err := e.Client.Get(ctx, types.NamespacedName{Name: options.Target}, &target); err != nil {
 		return nil, fmt.Errorf("目标节点必须先通过 join 加入集群: %w", err)
 	}
-	if err := validatePlanNodes(&source, &target, options.Mode); err != nil {
+	if err := validatePlanNodes(&source, &target); err != nil {
 		return nil, err
 	}
 	oldConfig, err := nodeHost(&source, options)
@@ -76,25 +68,42 @@ func (e *Engine) plan(ctx context.Context, options Options) (*State, error) {
 		return nil, err
 	}
 	state := &State{Version: stateVersion, ID: hex.EncodeToString(random[:]), ClusterUID: system.UID,
-		CreatedAt: time.Now().UTC(), Source: NodeIdentity{source.Name, source.UID},
-		Target: NodeIdentity{target.Name, target.UID}, SourceConfig: oldConfig, TargetConfig: newConfig,
+		CreatedAt: time.Now().UTC(), Source: NodeIdentity{Name: source.Name, UID: source.UID, Hostname: nodeHostname(&source)},
+		Target: NodeIdentity{Name: target.Name, UID: target.UID, Hostname: nodeHostname(&target)}, SourceConfig: oldConfig, TargetConfig: newConfig,
 		SourceTaints: source.Spec.Taints, TargetTaints: target.Spec.Taints, Options: options, Phase: phasePlanned}
 	state.SourceUnschedulable = source.Spec.Unschedulable
+	e.State = state
 	if err := e.inventoryInstances(ctx, state, &source, &target); err != nil {
 		return nil, err
 	}
-	if HasPendingVolumes(state) && state.Options.FilesystemHelper == "" {
-		state.Options.FilesystemHelper, err = defaultFilesystemHelper(source.Status.NodeInfo.Architecture)
-		if err != nil {
-			return nil, err
-		}
+	if err := validateReplacementNames(state); err != nil {
+		return nil, err
 	}
-	e.State = state
+	if err := e.inventoryDaemonSetCoverage(ctx, state, &source, &target); err != nil {
+		return nil, err
+	}
+	// auto/空值必须在首次持久化前归档，resume 与 status 看到的都是确定档位。
+	if state.Options.VerificationMode == "" || state.Options.VerificationMode == "auto" {
+		state.Options.VerificationMode = resolveVerificationMode(state)
+	}
 	if err := e.checkCapacity(ctx); err != nil {
 		return nil, err
 	}
-	e.logf("迁移计划 source=%s target=%s workloads=%d volumes=%d daemonSets=%d targetLabels=%v", source.Name, target.Name, len(state.Workloads), volumeCount(state), len(state.DaemonSets), options.TargetLabels)
+	e.logf("迁移计划 source=%s target=%s workloads=%d volumes=%d labelPatches=%d daemonSetGaps=%d", source.Name, target.Name, len(state.Workloads), volumeCount(state), len(state.TargetLabelPatches), len(state.DaemonSets))
+	e.observe(progress.Event{Level: progress.Info, Kind: "message", Message: "迁移计划已整理", Fields: map[string]string{"source": source.Name, "target": target.Name, "total": strconv.Itoa(len(state.Workloads)), "volumes": strconv.Itoa(volumeCount(state))}})
+	e.logf("校验档位 verificationMode=%s；fast=最终同步后比对结构元数据，strict=全量内容摘要", state.Options.VerificationMode)
+	e.observe(progress.Event{Level: progress.Info, Kind: "message", Message: "校验范围：fast 为最终同步后比较结构元数据；strict 为全量内容摘要", Fields: map[string]string{"verificationMode": state.Options.VerificationMode}})
+	if volumeCount(state) > 0 && (!state.Options.Precopy || state.Options.RsyncBandwidthLimit == 0) && controlPlaneNode(&target) {
+		e.logf("警告：目标节点 %s 为 control-plane，数据复制未限速。etcd 与存储同盘时全速写入可能拖慢 API 甚至触发续租超时中止。--rsync-bandwidth-limit 仅限制在线预同步", target.Name)
+		e.observe(progress.Event{Level: progress.Warn, Kind: "message", Message: "复制目标为控制平面，数据复制未限速。与 etcd 共用存储时复制可能拖慢 API", Fields: map[string]string{"node": target.Name}})
+	}
 	return state, nil
+}
+
+func controlPlaneNode(n *corev1.Node) bool {
+	_, cp := n.Labels["node-role.kubernetes.io/control-plane"]
+	_, master := n.Labels["node-role.kubernetes.io/master"]
+	return cp || master
 }
 
 func volumeCount(s *State) int {
@@ -103,6 +112,13 @@ func volumeCount(s *State) int {
 		n += len(workloadVolumes(w))
 	}
 	return n
+}
+
+func nodeHostname(n *corev1.Node) string {
+	if h := n.Labels[hostnameLabel]; h != "" {
+		return h
+	}
+	return n.Name
 }
 
 func nodeReady(n *corev1.Node) bool {
@@ -149,8 +165,7 @@ func replicas(value *int32) int32 {
 }
 
 func supportedOwner(owner *metav1.OwnerReference) bool {
-	return (owner.Kind == kindApp && strings.HasPrefix(owner.APIVersion, "dev.qingteng.cn/")) ||
-		((owner.Kind == "Prometheus" || owner.Kind == kindAlertmanager) && owner.APIVersion == "monitoring.coreos.com/v1")
+	return (owner.Kind == "Prometheus" || owner.Kind == kindAlertmanager) && owner.APIVersion == "monitoring.coreos.com/v1"
 }
 
 func (e *Engine) rejectHPA(ctx context.Context, workloads []*Workload) error {
@@ -181,13 +196,13 @@ func (e *Engine) inspectClaim(ctx context.Context, pvc *corev1.PersistentVolumeC
 	if err := e.Client.Get(ctx, types.NamespacedName{Name: pvc.Spec.VolumeName}, &pv); err != nil {
 		return nil, err
 	}
-	if pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.UID != pvc.UID || !pvOnNode(&pv, source.Name) {
+	if pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.UID != pvc.UID || !pvOnNode(&pv, nodeHostname(source)) {
 		return nil, errors.New("PV 节点或绑定 UID 不匹配")
 	}
 	if len(pv.OwnerReferences) != 0 {
 		return nil, errors.New("带 owner 的 PV 需要单独迁移策略")
 	}
-	if _, err := volumePath(&pv); err != nil {
+	if _, err := e.State.SourceConfig.checkedPath(&pv); err != nil {
 		return nil, err
 	}
 	if pvc.Spec.StorageClassName == nil {
@@ -197,4 +212,35 @@ func (e *Engine) inspectClaim(ctx context.Context, pvc *corev1.PersistentVolumeC
 		return nil, err
 	}
 	return &pv, nil
+}
+
+// InferPodSource fills the source node for a validated, single-Pod plan.
+func (o *Options) InferPodSource(ctx context.Context, c client.Client) error {
+	source, err := ResolvePodSource(ctx, c, o.Namespaces[0], o.Pod)
+	if err != nil {
+		return err
+	}
+	if source == o.Target {
+		return fmt.Errorf("指定 Pod %s/%s 已在目标节点 %s", o.Namespaces[0], o.Pod, o.Target)
+	}
+	o.Source = source
+	return nil
+}
+
+// ResolvePodSource returns the node of a scheduled, active Pod.
+func ResolvePodSource(ctx context.Context, c client.Client, namespace, podName string) (string, error) {
+	key := types.NamespacedName{Namespace: namespace, Name: podName}
+	var pod corev1.Pod
+	if err := c.Get(ctx, key, &pod); apierrors.IsNotFound(err) {
+		return "", fmt.Errorf("指定 Pod %s 不存在，未生成迁移计划: %w", key, err)
+	} else if err != nil {
+		return "", fmt.Errorf("读取指定 Pod %s: %w", key, err)
+	}
+	if pod.DeletionTimestamp != nil || terminalPod(&pod) {
+		return "", fmt.Errorf("指定 Pod %s 已结束或正在删除，不能迁移", key)
+	}
+	if pod.Spec.NodeName == "" {
+		return "", fmt.Errorf("指定 Pod %s 尚未调度到节点，不能迁移", key)
+	}
+	return pod.Spec.NodeName, nil
 }

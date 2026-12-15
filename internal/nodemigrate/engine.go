@@ -12,6 +12,8 @@ import (
 
 func (e *Engine) logf(format string, args ...any) {
 	if e.Output != nil {
+		e.outputMu.Lock()
+		defer e.outputMu.Unlock()
 		if _, err := fmt.Fprintf(e.Output, "[%s] [node-migration %s] "+format+"\n", append([]any{time.Now().UTC().Format(time.RFC3339), e.State.ID}, args...)...); err != nil {
 			logger.Debugf("write migration progress: %v", err)
 		}
@@ -31,7 +33,7 @@ func (e *Engine) Apply(ctx context.Context, allowDowntime bool) error {
 	}
 	// ActiveStage is observation only; a crashed attempt is not a parent stage.
 	e.State.ActiveStage = nil
-	return e.withLease(ctx, e.applyInstances)
+	return e.WithLease(ctx, e.applyInstances)
 }
 
 func (e *Engine) cordonSource(ctx context.Context) error {
