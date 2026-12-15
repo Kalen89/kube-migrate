@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	authorizationv1 "k8s.io/api/authorization/v1"
@@ -43,7 +44,10 @@ func TestApplyWaitsForEveryCurrentAPIServerBeforeEviction(t *testing.T) {
 		}
 		return []client.Client{primary, secondary}, nil
 	}
-	require.Error(t, e.Apply(t.Context(), true))
+	waitTimeout := e.State.Options.WaitTimeout
+	e.State.Options.WaitTimeout = 100 * time.Millisecond
+	require.ErrorIs(t, e.Apply(t.Context(), true), context.DeadlineExceeded)
+	e.State.Options.WaitTimeout = waitTimeout
 	require.Greater(t, observed, 0)
 	var original corev1.Pod
 	require.NoError(t, e.Client.Get(t.Context(), client.ObjectKeyFromObject(&w.Instance.Pod), &original))

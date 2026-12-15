@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
@@ -28,6 +29,7 @@ func TestHealthBeforeAndAfterUseConfiguredStatusAndDoNotFollowRedirects(t *testi
 	e.State.Options.HealthChecks = []HealthCheck{{Name: "service", URL: server.URL + "/ok"}}
 	require.NoError(t, e.checkHealth(t.Context()))
 	e.State.Options.HealthChecks[0].URL = server.URL + "/redirect"
+	e.State.Options.WaitTimeout = 100 * time.Millisecond
 	require.ErrorContains(t, e.checkHealth(t.Context()), "deadline exceeded")
 }
 
@@ -110,6 +112,7 @@ func TestUnhealthyBaselineBlocksBeforeStoppingService(t *testing.T) {
 	defer server.Close()
 	e, w := singleVolumeInstanceFixture(t)
 	e.State.Options.HealthChecks = []HealthCheck{{Name: "login", URL: server.URL}}
+	e.State.Options.WaitTimeout = 100 * time.Millisecond
 	require.ErrorContains(t, e.Apply(t.Context(), true), "健康检查")
 	require.Equal(t, phasePrepared, w.Volumes[0].Phase)
 	require.True(t, w.Instance.EvictionRequestedAt.IsZero())
